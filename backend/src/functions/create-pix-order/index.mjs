@@ -373,6 +373,7 @@ export const handler = async (event) => {
         purchaseCode,
         raffleId,
         numbers,
+        createdAt: order.createdAt,
         quantity: numbers.length,
         unitPriceInCents,
         amountInCents,

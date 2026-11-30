@@ -1071,65 +1071,328 @@ function PublicOrganizerPage({ publicId }) {
   return <main className="public-profile-page"><div className="container"><section className="public-profile-heading"><div className="public-profile-heading__logo">{profile.logoUrl ? <img src={profile.logoUrl} alt={`Logotipo de ${profile.publicName}`} /> : <span>{profile.publicName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join('').toUpperCase()}</span>}</div><div><p className="section-kicker">Perfil público do organizador</p><h1>{profile.publicName}</h1><p>{profile.message || 'Confira as rifas ativas e os resultados deste organizador.'}</p></div><a className="public-profile-heading__consult" href="/consultar-compra">Consultar compra</a></section>{featured.length > 0 && <section className="section public-profile-raffles"><div className="section-heading"><p className="section-kicker">Selecionadas pelo organizador</p><h2>Rifas em destaque</h2></div><div className="raffle-grid">{featured.map((raffle) => <RaffleCard key={raffle.id} raffle={raffle} />)}</div></section>}<section className="section public-profile-raffles"><div className="section-heading"><p className="section-kicker">Campanhas públicas</p><h2>{featured.length ? 'Todas as rifas' : 'Rifas e resultados'}</h2></div>{other.length ? <div className="raffle-grid">{other.map((raffle) => <RaffleCard key={raffle.id} raffle={raffle} />)}</div> : !featured.length ? <p className="raffles-empty">Este organizador ainda não tem rifas públicas disponíveis.</p> : null}</section><DrawnRafflesSection raffles={featured.filter((raffle) => raffle.status === 'DRAWN').concat(otherDrawn)} /></div></main>;
 }
 
-async function savePurchaseReceiptPdf(order, raffle) {
-  const doc = new jsPDF();
-  const lookupUrl = `${window.location.origin}/consultar-compra?codigo=${encodeURIComponent(order.purchaseCode)}`;
-  const numbers = order.numbers.map((number) => String(number).padStart(2, '0')).join(', ');
-  const expiresAt = order.expiresAt ? new Date(order.expiresAt).toLocaleString('pt-BR', { dateStyle: 'medium', timeStyle: 'short' }) : '—';
-  let y = 55;
+async function loadReceiptImage(source, raffleId) {
+  if (!source || typeof window === 'undefined') return null;
 
+  return new Promise((resolve) => {
+    let finished = false;
+    let timeoutId = 0;
+    const finish = (value) => {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(timeoutId);
+      resolve(value);
+    };
+    const sourceUrl = new URL(source, window.location.origin);
+    const imageSource = sourceUrl.origin === window.location.origin
+      ? sourceUrl.href
+      : '/api/raffles/' + encodeURIComponent(raffleId) + '/image';
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    image.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 720;
+        canvas.height = 480;
+        const context = canvas.getContext('2d');
+        if (!context) return finish(null);
+
+        const scale = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
+        const imageWidth = image.naturalWidth * scale;
+        const imageHeight = image.naturalHeight * scale;
+        context.drawImage(image, (canvas.width - imageWidth) / 2, (canvas.height - imageHeight) / 2, imageWidth, imageHeight);
+        finish(canvas.toDataURL('image/jpeg', 0.9));
+      } catch {
+        finish(null);
+      }
+    };
+    image.onerror = () => finish(null);
+    timeoutId = window.setTimeout(() => finish(null), 3000);
+    image.src = imageSource;
+  });
+}
+
+async function savePurchaseReceiptPdf(order, raffle) {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 16;
+  const contentWidth = pageWidth - margin * 2;
+  const colors = {
+    green: [11, 130, 95],
+    darkGreen: [7, 61, 49],
+    deepGreen: [6, 47, 39],
+    mint: [237, 247, 241],
+    ink: [21, 36, 30],
+    muted: [113, 128, 120],
+    line: [224, 233, 227],
+    amber: [132, 83, 18],
+    amberBg: [255, 248, 229],
+    amberLine: [241, 225, 188],
+    white: [255, 255, 255],
+  };
+  const lookupUrl = window.location.origin + '/consultar-compra?codigo=' + encodeURIComponent(order.purchaseCode);
+  const raffleImage = await loadReceiptImage(raffle.image, raffle.id || order.raffleId);
+  const generatedAt = order.createdAt ? new Date(order.createdAt) : new Date();
+  const generatedLabel = Number.isNaN(generatedAt.valueOf())
+    ? 'Data não disponível'
+    : generatedAt.toLocaleString('pt-BR', { dateStyle: 'medium', timeStyle: 'short' });
+  const expiresAt = order.expiresAt ? new Date(order.expiresAt) : null;
+  const expiresLabel = expiresAt && !Number.isNaN(expiresAt.valueOf())
+    ? expiresAt.toLocaleString('pt-BR', { dateStyle: 'medium', timeStyle: 'short' })
+    : 'Data não disponível';
+  const raffleCode = raffle.id || order.raffleId || '—';
+  const numbers = [...(order.numbers || [])]
+    .sort((first, second) => first - second)
+    .map((number) => String(number).padStart(2, '0'));
+  let y = 0;
+
+  const addContinuationHeader = () => {
+    doc.addPage();
+    doc.setFillColor(...colors.deepGreen);
+    doc.rect(0, 0, pageWidth, 18, 'F');
+    doc.setTextColor(...colors.white);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.text('RIFOU', margin, 11);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.text('COMPROVANTE DE PRÉ-RESERVA · CONTINUAÇÃO', pageWidth - margin, 11, { align: 'right' });
+    doc.setDrawColor(...colors.green);
+    doc.setLineWidth(0.7);
+    doc.line(margin, 19, pageWidth - margin, 19);
+    y = 28;
+  };
+  const ensureSpace = (height) => {
+    if (y + height > pageHeight - 19) addContinuationHeader();
+  };
+  const addSectionHeading = (label) => {
+    ensureSpace(9);
+    doc.setTextColor(...colors.darkGreen);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.text(label, margin, y);
+    y += 6;
+  };
+
+  doc.setFillColor(...colors.deepGreen);
+  doc.rect(0, 0, pageWidth, 36, 'F');
+  doc.setFillColor(...colors.green);
+  doc.roundedRect(margin, 9, 11, 11, 2, 2, 'F');
+  doc.setTextColor(...colors.white);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(20);
-  doc.setTextColor(22, 61, 44);
-  doc.text('RIFOU', 20, 24);
-  doc.setFontSize(16);
-  doc.setTextColor(23, 37, 29);
-  doc.text('Comprovante da reserva', 20, 38);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(11);
-  doc.text('Rifa', 20, y);
-  y += 7;
-  doc.setFont('helvetica', 'bold');
-  const titleLines = doc.splitTextToSize(raffle.title, 170);
-  doc.text(titleLines, 20, y);
-  y += titleLines.length * 6 + 7;
-  doc.setFont('helvetica', 'normal');
-  doc.text('Código da compra', 20, y);
-  y += 8;
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
-  doc.text(order.purchaseCode, 20, y);
-  y += 12;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(11);
-  const numberLines = doc.splitTextToSize(`Números: ${numbers}`, 170);
-  doc.text(numberLines, 20, y);
-  y += numberLines.length * 6 + 3;
-  doc.text(`Valor total: ${formatCurrency(order.amountInCents / 100)}`, 20, y);
-  y += 8;
-  doc.text(`Reserva válida até: ${expiresAt}`, 20, y);
-  y += 15;
-  doc.setTextColor(163, 65, 41);
-  doc.setFont('helvetica', 'bold');
-  const receiptNotice = order.isDemo
-    ? 'Reserva demonstrativa. Este documento não confirma pagamento.'
-    : 'Este comprovante registra a reserva. O Pix deve ser pago em até 15 minutos; o organizador confirma o pagamento manualmente.';
-  const noticeLines = doc.splitTextToSize(receiptNotice, 170);
-  doc.text(noticeLines, 20, y);
-  y += noticeLines.length * 6 + 10;
-  doc.setTextColor(23, 37, 29);
-  doc.setFont('helvetica', 'normal');
-  doc.text('Acesse este link para consultar a compra:', 20, y);
-  y += 10;
-  doc.setTextColor(33, 124, 88);
-  doc.textWithLink('Consultar compra no RIFOU', 20, y, { url: lookupUrl });
-  y += 10;
-  doc.setTextColor(23, 37, 29);
   doc.setFontSize(8);
-  const urlLines = doc.splitTextToSize(lookupUrl, 170);
-  doc.text(urlLines, 20, y);
-  doc.link(20, y - 3, 170, urlLines.length * 4, { url: lookupUrl });
-  doc.save(`rifou-comprovante-${order.purchaseCode}.pdf`);
+  doc.text('R', margin + 3.7, 16.5);
+  doc.setFontSize(19);
+  doc.text('RIFOU', margin + 16, 17);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(210, 232, 218);
+  doc.text('PLATAFORMA DE RIFAS · DOCUMENTO DE PRÉ-RESERVA', margin, 29);
+  doc.setTextColor(...colors.white);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.text('RESERVA DE NÚMEROS', pageWidth - margin, 16, { align: 'right' });
+  doc.setFillColor(...colors.green);
+  doc.rect(0, 36, pageWidth, 1.5, 'F');
+
+  doc.setFillColor(...colors.amberBg);
+  doc.setDrawColor(...colors.amberLine);
+  doc.roundedRect(margin, 43, contentWidth, 17, 2.5, 2.5, 'FD');
+  doc.setTextColor(...colors.amber);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.text('PRÉ-RESERVA REGISTRADA · PAGAMENTO PENDENTE', margin + 6, 53.5);
+  doc.setFontSize(6.5);
+  doc.text('NÃO É COMPROVANTE DE PAGAMENTO', pageWidth - margin - 5, 53.5, { align: 'right' });
+
+  doc.setTextColor(...colors.ink);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(17);
+  doc.text('Comprovante de pré-reserva', margin, 72);
+  doc.setTextColor(...colors.muted);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text('Registro dos números selecionados e do Pix gerado.', margin, 79);
+
+  const raffleCardY = 86;
+  const raffleCardHeight = 60;
+  doc.setFillColor(...colors.white);
+  doc.setDrawColor(...colors.line);
+  doc.roundedRect(margin, raffleCardY, contentWidth, raffleCardHeight, 3, 3, 'FD');
+  const imageX = margin + 5;
+  const imageY = raffleCardY + 4;
+  const imageWidth = 54;
+  const imageHeight = 52;
+  doc.setFillColor(...colors.mint);
+  doc.roundedRect(imageX, imageY, imageWidth, imageHeight, 2, 2, 'F');
+  if (raffleImage) {
+    doc.addImage(raffleImage, 'JPEG', imageX + 1, imageY + 1, imageWidth - 2, imageHeight - 2);
+  } else {
+    doc.setTextColor(...colors.muted);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.text('Imagem da rifa', imageX + imageWidth / 2, imageY + imageHeight / 2, { align: 'center' });
+  }
+  const raffleTextX = margin + 66;
+  const raffleTextWidth = contentWidth - 72;
+  doc.setTextColor(...colors.muted);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.5);
+  doc.text('CÓDIGO DA RIFA', raffleTextX, raffleCardY + 10);
+  doc.setTextColor(...colors.darkGreen);
+  doc.setFontSize(8);
+  doc.text(String(raffleCode), raffleTextX + 27, raffleCardY + 10);
+  doc.setTextColor(...colors.ink);
+  doc.setFontSize(13);
+  const raffleTitleLines = doc.splitTextToSize(raffle.title || 'Rifa', raffleTextWidth).slice(0, 2);
+  doc.text(raffleTitleLines, raffleTextX, raffleCardY + 21, { lineHeightFactor: 1.1 });
+  const organizerY = raffleCardY + 24 + raffleTitleLines.length * 5.7;
+  doc.setTextColor(...colors.muted);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.text('ORGANIZADOR', raffleTextX, organizerY);
+  doc.setTextColor(...colors.ink);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.text(raffle.organizer || 'Organizador RIFOU', raffleTextX, organizerY + 5);
+  if (raffle.organizerProfile?.publicName && raffle.organizerProfile.publicName !== raffle.organizer) {
+    doc.setTextColor(...colors.muted);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.text('Perfil público: ' + raffle.organizerProfile.publicName, raffleTextX, organizerY + 10);
+  }
+
+  const prizeValueLabel = raffle.prizeValue === 'A confirmar'
+    ? 'A confirmar'
+    : 'R$ ' + (raffle.prizeValue || '—');
+  const detailsY = organizerY + (raffle.organizerProfile?.publicName && raffle.organizerProfile.publicName !== raffle.organizer ? 15 : 10);
+  doc.setTextColor(...colors.darkGreen);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.8);
+  doc.text('Prêmio: ' + prizeValueLabel, raffleTextX, detailsY);
+  doc.setTextColor(...colors.muted);
+  doc.setFont('helvetica', 'normal');
+  doc.text('Sorteio: ' + (raffle.drawingDateLong || raffle.drawingDate || 'A definir'), raffleTextX, detailsY + 4.5);
+
+  y = 154;
+  addSectionHeading('Descrição da rifa');
+  doc.setTextColor(...colors.ink);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  const descriptionLines = doc.splitTextToSize(raffle.description || 'Sem descrição cadastrada.', contentWidth);
+  for (const line of descriptionLines) {
+    ensureSpace(5);
+    doc.text(line, margin, y);
+    y += 4.5;
+  }
+  y += 2;
+
+  ensureSpace(35);
+  addSectionHeading('Dados da pré-reserva');
+  const metricGap = 4;
+  const metricWidth = (contentWidth - metricGap * 2) / 3;
+  const metricY = y;
+  const metrics = [
+    ['CÓDIGO DA COMPRA', order.purchaseCode, 7.5],
+    ['PIX GERADO EM', generatedLabel, 7],
+    ['VALOR DA RESERVA', formatCurrency(order.amountInCents / 100), 9],
+  ];
+  metrics.forEach(([label, value, valueSize], index) => {
+    const x = margin + index * (metricWidth + metricGap);
+    doc.setFillColor(...colors.mint);
+    doc.roundedRect(x, metricY, metricWidth, 21, 2.5, 2.5, 'F');
+    doc.setTextColor(...colors.muted);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6);
+    doc.text(label, x + 3, metricY + 7);
+    doc.setTextColor(...colors.darkGreen);
+    doc.setFontSize(valueSize);
+    const valueLines = doc.splitTextToSize(String(value), metricWidth - 6).slice(0, 2);
+    doc.text(valueLines, x + 3, metricY + 14, { lineHeightFactor: 1.05 });
+  });
+  y += 26;
+  doc.setTextColor(...colors.ink);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text('Pré-reserva válida até: ' + expiresLabel, margin, y);
+  y += 7;
+
+  const receiptNotice = order.isDemo
+    ? 'Esta reserva é demonstrativa. O Pix gerado não aceita pagamentos e este documento não confirma pagamento.'
+    : 'Este documento registra somente a pré-reserva; não comprova pagamento. Os números serão confirmados após o pagamento via Pix e a validação do recebimento pelo organizador.';
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  const noticeLines = doc.splitTextToSize(receiptNotice, contentWidth - 12);
+  const noticeHeight = 14 + noticeLines.length * 4.2;
+  ensureSpace(noticeHeight);
+  doc.setFillColor(...colors.amberBg);
+  doc.setDrawColor(...colors.amberLine);
+  doc.roundedRect(margin, y, contentWidth, noticeHeight, 2.5, 2.5, 'FD');
+  doc.setTextColor(...colors.amber);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.text('Atenção: pagamento ainda pendente', margin + 6, y + 6);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text(noticeLines, margin + 6, y + 11, { lineHeightFactor: 1.05 });
+  y += noticeHeight + 5;
+
+  addSectionHeading('Números vinculados a esta pré-reserva');
+  const numberMidpoint = Math.ceil(numbers.length / 2);
+  const numberColumns = [
+    numbers.slice(0, numberMidpoint).join(', ') || '—',
+    numbers.slice(numberMidpoint).join(', '),
+  ];
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  const numberColumnWidth = (contentWidth - 20) / 2;
+  const numberLines = numberColumns.map((column) => doc.splitTextToSize(column || ' ', numberColumnWidth));
+  const numberLineCount = Math.max(numberLines[0].length, numberLines[1].length);
+  const numberBoxHeight = Math.max(17, 9 + numberLineCount * 4.4);
+  ensureSpace(numberBoxHeight + 4);
+  doc.setFillColor(...colors.mint);
+  doc.setDrawColor(...colors.line);
+  doc.roundedRect(margin, y, contentWidth, numberBoxHeight, 2.5, 2.5, 'FD');
+  doc.setTextColor(...colors.darkGreen);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  const leftNumberX = margin + 6;
+  const rightNumberX = margin + contentWidth / 2 + 3;
+  numberLines[0].forEach((line, index) => doc.text(line, leftNumberX, y + 7 + index * 4.4));
+  numberLines[1].forEach((line, index) => doc.text(line, rightNumberX, y + 7 + index * 4.4));
+  y += numberBoxHeight + 5;
+
+  ensureSpace(13);
+  doc.setTextColor(...colors.green);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.textWithLink('Consultar esta compra no RIFOU', margin, y, { url: lookupUrl });
+  y += 5;
+  doc.setTextColor(...colors.muted);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.5);
+  const urlLines = doc.splitTextToSize(lookupUrl, contentWidth);
+  urlLines.forEach((line) => {
+    ensureSpace(4);
+    doc.text(line, margin, y);
+    doc.link(margin, y - 3, contentWidth, 4, { url: lookupUrl });
+    y += 3.5;
+  });
+
+  const totalPages = doc.internal.getNumberOfPages();
+  for (let page = 1; page <= totalPages; page += 1) {
+    doc.setPage(page);
+    doc.setDrawColor(...colors.line);
+    doc.setLineWidth(0.3);
+    doc.line(margin, pageHeight - 13, pageWidth - margin, pageHeight - 13);
+    doc.setTextColor(...colors.muted);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.text('RIFOU · Comprovante de pré-reserva', margin, pageHeight - 7);
+    doc.text('Página ' + page + ' de ' + totalPages, pageWidth - margin, pageHeight - 7, { align: 'right' });
+  }
+  doc.save('rifou-pre-reserva-' + order.purchaseCode + '.pdf');
 }
 
 function RafflesLoadState({ error, onRetry }) {

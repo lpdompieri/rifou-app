@@ -36,6 +36,7 @@ export async function createPixOrder({ raffleId, name, phone, numbers }) {
     raffleId: payload.item.raffleId,
     numbers: payload.item.numbers,
     amountInCents: payload.item.amountInCents,
+    createdAt: typeof payload.item.createdAt === 'string' ? payload.item.createdAt : new Date().toISOString(),
     expiresAt: payload.item.expiresAt,
     copyPasteCode: payload.item.copyPasteCode,
     pixTxid: typeof payload.item.pixTxid === 'string' ? payload.item.pixTxid : '',
