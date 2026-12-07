@@ -30,6 +30,10 @@ function toPublicRaffle(item, featured) {
     id: item.raffleId,
     image: item.image || '',
     imageAlt: item.imageAlt || item.title || 'Imagem da rifa',
+    media: Array.isArray(item.media) && item.media.length
+      ? item.media
+      : (item.image ? [{ type: 'IMAGE', url: item.image, alt: item.imageAlt || item.title || '' }] : []),
+    featuredMediaIndex: Number.isInteger(item.featuredMediaIndex) ? item.featuredMediaIndex : 0,
     organizer: item.organizer || 'Organizador',
     title: item.title || 'Rifa',
     description: item.description || '',

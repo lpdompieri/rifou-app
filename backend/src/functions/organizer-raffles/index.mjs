@@ -17,6 +17,10 @@ const auditEventsTable = process.env.AUDIT_EVENTS_TABLE;
 const organizerSupportTicketsTable = process.env.ORGANIZER_SUPPORT_TICKETS_TABLE;
 const organizerProfilesTable = process.env.ORGANIZER_PROFILES_TABLE;
 const organizerContactsTable = process.env.ORGANIZER_CONTACTS_TABLE;
+const organizationsTable = process.env.ORGANIZATIONS_TABLE;
+const organizerMembershipsTable = process.env.ORGANIZER_MEMBERSHIPS_TABLE;
+const accessRequestsTable = process.env.ACCESS_REQUESTS_TABLE;
+const accessRequestsByEmailIndex = process.env.ACCESS_REQUESTS_BY_EMAIL_INDEX || 'AccessRequestsByEmailIndex';
 const organizerAuditIndex = 'OrganizerAuditEventsIndex';
 const raffleAuditIndex = 'RaffleAuditEventsIndex';
 const supportTicketsIndex = 'OrganizerSupportTicketsIndex';
@@ -32,6 +36,8 @@ const DEFAULT_AUDIT_PAGE_SIZE = 50;
 const MAX_AUDIT_PAGE_SIZE = 100;
 const MAX_SUPPORT_TICKET_PAGE_SIZE = 50;
 const MAX_RAFFLE_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_RAFFLE_VIDEO_BYTES = 50 * 1024 * 1024;
+const MAX_RAFFLE_MEDIA_ITEMS = 4;
 const HOME_FEATURED_CONFIG_KEY = 'HOME_FEATURED_RAFFLE';
 const DEFAULT_COMPLETION_DELAY_DAYS = 30;
 const MIN_COMPLETION_DELAY_DAYS = 1;
@@ -41,6 +47,10 @@ const RAFFLE_IMAGE_TYPES = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
+};
+const RAFFLE_VIDEO_TYPES = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
 };
 
 function json(statusCode, payload) {
@@ -64,22 +74,126 @@ function emailFromClaims(claims) {
   const candidates = [claims.email, claims.username, claims['cognito:username']];
   return candidates.find((value) => typeof value === 'string'
     && value.length <= 254
-    && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) || '';
+    && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))?.toLowerCase() || '';
 }
 
-function ownerFrom(event) {
+async function ownerFrom(event) {
   const claims = event.requestContext?.authorizer?.jwt?.claims;
-  const sub = claims?.sub;
-  if (typeof sub !== 'string' || !sub) return null;
+  const actorSub = claims?.sub;
+  if (typeof actorSub !== 'string' || !actorSub) return null;
+  if (!organizationsTable || !organizerMembershipsTable) {
+    throw new Error('Organizer organization tables are not configured.');
+  }
   const email = emailFromClaims(claims);
-  return {
-    sub,
+  const identity = {
+    actorSub,
     label: typeof claims.name === 'string' && claims.name
       ? claims.name
       : typeof claims.email === 'string' && claims.email
       ? claims.email
       : typeof claims.username === 'string' && claims.username ? claims.username : 'Organizador',
     email,
+  };
+
+  let membershipResult = await dynamo.send(new GetCommand({
+    TableName: organizerMembershipsTable,
+    Key: { organizerSub: actorSub },
+    ConsistentRead: true,
+  }));
+  let membership = membershipResult.Item;
+  const hasExistingMembership = Boolean(membership);
+
+  if (!membership && accessRequestsTable && email) {
+    const requests = await dynamo.send(new QueryCommand({
+      TableName: accessRequestsTable,
+      IndexName: accessRequestsByEmailIndex,
+      KeyConditionExpression: '#email = :email',
+      ExpressionAttributeNames: { '#email': 'email' },
+      ExpressionAttributeValues: { ':email': email },
+      ScanIndexForward: false,
+      Limit: 100,
+    }));
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    for (const request of requests.Items || []) {
+      if (!['PENDING', 'APPROVED'].includes(request.status)
+        || Number(request.expiresAt || 0) <= nowEpoch
+        || !request.organizationCode || !request.organizationId) continue;
+      const requestedOrganization = await dynamo.send(new GetCommand({
+        TableName: organizationsTable,
+        Key: { organizationCode: request.organizationCode },
+        ConsistentRead: true,
+      }));
+      if (requestedOrganization.Item?.organizationId === request.organizationId) {
+        membership = {
+          organizationSub: actorSub,
+          organizationId: request.organizationId,
+          organizationCode: request.organizationCode,
+          email,
+        };
+        break;
+      }
+    }
+  }
+
+  if (!membership) {
+    let organizationCode;
+    let createdOrganization = false;
+    for (let attempt = 0; attempt < 5 && !createdOrganization; attempt += 1) {
+      organizationCode = `RF-${randomBytes(8).toString('hex').toUpperCase()}`;
+      try {
+        await dynamo.send(new PutCommand({
+          TableName: organizationsTable,
+          Item: {
+            organizationCode,
+            organizationId: actorSub,
+            createdBySub: actorSub,
+            createdAt: new Date().toISOString(),
+          },
+          ConditionExpression: 'attribute_not_exists(organizationCode)',
+        }));
+        createdOrganization = true;
+      } catch (error) {
+        if (error?.name !== 'ConditionalCheckFailedException') throw error;
+      }
+    }
+    if (!createdOrganization) throw new Error('Could not create a unique organization code.');
+    membership = { organizationSub: actorSub, organizationId: actorSub, organizationCode, email };
+  }
+
+  if (!hasExistingMembership) {
+    const membershipItem = {
+      organizerSub: actorSub,
+      organizationId: membership.organizationId,
+      organizationCode: membership.organizationCode,
+      ...(email ? { email } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    try {
+      await dynamo.send(new PutCommand({
+        TableName: organizerMembershipsTable,
+        Item: membershipItem,
+        ConditionExpression: 'attribute_not_exists(organizerSub)',
+      }));
+      membership = membershipItem;
+    } catch (error) {
+      if (error?.name !== 'ConditionalCheckFailedException') throw error;
+      membershipResult = await dynamo.send(new GetCommand({
+        TableName: organizerMembershipsTable,
+        Key: { organizerSub: actorSub },
+        ConsistentRead: true,
+      }));
+      membership = membershipResult.Item;
+      if (!membership) throw error;
+    }
+  }
+
+  return {
+    ...identity,
+    // Keep the existing raffle owner key as the organization ID. For an
+    // existing single-user organization this equals its original Cognito sub.
+    sub: membership.organizationId,
+    organizationId: membership.organizationId,
+    organizationCode: membership.organizationCode,
   };
 }
 
@@ -88,6 +202,7 @@ function auditPut(owner, { action, raffleId, raffleTitle, details = {}, occurred
   const item = {
     auditId: randomUUID(),
     organizerSub: owner.sub,
+    actorSub: owner.actorSub,
     actor: owner.email || owner.label,
     ...(owner.email ? { actorEmail: owner.email } : {}),
     action,
@@ -188,6 +303,55 @@ function isManagedRaffleImage(value) {
   }
 }
 
+function isManagedRaffleVideo(value) {
+  if (!imagesPublicBaseUrl || typeof value !== 'string') return false;
+  try {
+    const base = new URL(imagesPublicBaseUrl);
+    const video = new URL(value);
+    return base.protocol === 'https:'
+      && video.protocol === 'https:'
+      && video.origin === base.origin
+      && !video.search
+      && !video.hash
+      && /^\/raffle-images\/[0-9a-f-]{36}\.(mp4|webm)$/i.test(video.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeRaffleMedia(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_RAFFLE_MEDIA_ITEMS) return null;
+  const media = [];
+  for (const item of value) {
+    const type = typeof item?.type === 'string' ? item.type.toUpperCase() : '';
+    const url = normalizeImage(item?.url);
+    const alt = normalizeText(item?.alt || '', { max: 200 });
+    if (!['IMAGE', 'VIDEO'].includes(type) || !url || alt === null
+      || (type === 'IMAGE' && !isManagedRaffleImage(url))
+      || (type === 'VIDEO' && !isManagedRaffleVideo(url))) return null;
+    media.push({ type, url, alt });
+  }
+  return media.some((item) => item.type === 'IMAGE') ? media : null;
+}
+
+function raffleMediaObjectKey(value) {
+  if (!isManagedRaffleImage(value) && !isManagedRaffleVideo(value)) return '';
+  try {
+    return new URL(value).pathname.slice(1);
+  } catch {
+    return '';
+  }
+}
+
+function raffleMediaKeys(raffle) {
+  const urls = [raffle?.image, ...(Array.isArray(raffle?.media) ? raffle.media.map((item) => item?.url) : [])];
+  const keys = urls.map(raffleMediaObjectKey).filter(Boolean);
+  if (Array.isArray(raffle?.retiredMediaKeys)) {
+    keys.push(...raffle.retiredMediaKeys.filter((key) => typeof key === 'string' && /^raffle-images\/[0-9a-f-]{36}\.(avif|jpg|png|webp|mp4|webm)$/i.test(key)));
+  }
+  return [...new Set(keys)];
+}
+
 function toOwnedRaffle(item) {
   const numberCount = Number(item.numberCount || 0);
   const calculatedPrizeInCents = Number(item.priceInCents) * numberCount;
@@ -212,6 +376,10 @@ function toOwnedRaffle(item) {
     prizeValueInCents,
     image: item.image || '',
     imageAlt: item.imageAlt || item.title,
+    media: Array.isArray(item.media) && item.media.length
+      ? item.media
+      : (item.image ? [{ type: 'IMAGE', url: item.image, alt: item.imageAlt || item.title || '' }] : []),
+    featuredMediaIndex: Number.isInteger(item.featuredMediaIndex) ? item.featuredMediaIndex : 0,
     priceInCents: Number(item.priceInCents || 0),
     price: (Number(item.priceInCents || 0) / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
     numberCount,
@@ -446,7 +614,7 @@ async function createSupportTicket(event, owner) {
   const now = new Date().toISOString();
   const item = {
     ticketId,
-    organizerSub: owner.sub,
+    organizerSub: owner.actorSub,
     organizerLabel: owner.label,
     organizerEmail: owner.email,
     subject,
@@ -602,8 +770,14 @@ function validateCreate(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const title = normalizeText(payload.title, { min: 4, max: 120 });
   const description = normalizeText(payload.description, { min: 4, max: 2000 });
-  const image = normalizeImage(payload.image);
-  const imageAlt = normalizeText(payload.imageAlt || title, { min: 1, max: 200 });
+  const media = Object.hasOwn(payload, 'media')
+    ? normalizeRaffleMedia(payload.media)
+    : normalizeRaffleMedia([{ type: 'IMAGE', url: payload.image, alt: payload.imageAlt || title }]);
+  const requestedFeaturedIndex = Object.hasOwn(payload, 'featuredMediaIndex') ? Number(payload.featuredMediaIndex) : 0;
+  const featuredMediaIndex = Number.isInteger(requestedFeaturedIndex) ? requestedFeaturedIndex : -1;
+  const featuredMedia = media?.[featuredMediaIndex];
+  const image = featuredMedia?.type === 'IMAGE' ? featuredMedia.url : null;
+  const imageAlt = normalizeText(payload.imageAlt || featuredMedia?.alt || title, { min: 1, max: 200 });
   const prizeValueInCents = normalizePrice(payload.prizeValueInCents);
   const priceInCents = normalizePrice(payload.priceInCents);
   const numberCount = normalizeNumberCount(payload.numberCount);
@@ -613,7 +787,7 @@ function validateCreate(payload) {
   const totalValueInCents = priceInCents !== null && numberCount !== null
     ? priceInCents * numberCount
     : NaN;
-  if (!title || !description || image === null || !isManagedRaffleImage(image) || !imageAlt
+  if (!title || !description || !media || !image || !imageAlt
     || prizeValueInCents === null || !Number.isSafeInteger(totalValueInCents)
     || prizeValueInCents !== totalValueInCents
     || priceInCents === null || numberCount === null || maxNumbersPerUser === null
@@ -625,6 +799,8 @@ function validateCreate(payload) {
     prizeValueInCents,
     image,
     imageAlt,
+    media: media.map((item, index) => index === featuredMediaIndex ? { ...item, alt: imageAlt } : item),
+    featuredMediaIndex,
     priceInCents,
     numberCount,
     maxNumbersPerUser,
@@ -642,6 +818,7 @@ function validatePatch(payload) {
     ['prizeValueInCents', normalizePrice],
     ['image', normalizeImage],
     ['imageAlt', (value) => normalizeText(value, { min: 1, max: 200 })],
+    ['media', normalizeRaffleMedia],
     ['priceInCents', normalizePrice],
     ['numberCount', normalizeNumberCount],
     ['maxNumbersPerUser', normalizeMaxNumbersPerUser],
@@ -653,6 +830,20 @@ function validatePatch(payload) {
     const normalized = normalizer(payload[field]);
     if (normalized === null) return null;
     fields[field] = normalized;
+  }
+  if (Object.hasOwn(payload, 'media')) {
+    const requestedIndex = Object.hasOwn(payload, 'featuredMediaIndex') ? Number(payload.featuredMediaIndex) : 0;
+    const featuredMediaIndex = Number.isInteger(requestedIndex) ? requestedIndex : -1;
+    const featuredMedia = fields.media?.[featuredMediaIndex];
+    if (!featuredMedia || featuredMedia.type !== 'IMAGE') return null;
+    const imageAlt = normalizeText(payload.imageAlt || featuredMedia.alt || payload.title || 'Imagem da rifa', { min: 1, max: 200 });
+    if (!imageAlt) return null;
+    fields.image = featuredMedia.url;
+    fields.imageAlt = imageAlt;
+    fields.media = fields.media.map((item, index) => index === featuredMediaIndex ? { ...item, alt: imageAlt } : item);
+    fields.featuredMediaIndex = featuredMediaIndex;
+  } else if (Object.hasOwn(payload, 'featuredMediaIndex')) {
+    return null;
   }
   return Object.keys(fields).length ? fields : null;
 }
@@ -1079,6 +1270,17 @@ async function update(event, owner) {
     }
   }
 
+  if (Object.hasOwn(fields, 'media')) {
+    const currentMediaKeys = new Set(raffleMediaKeys({ ...current, retiredMediaKeys: [] }));
+    const nextMediaKeys = new Set(fields.media.map((item) => raffleMediaObjectKey(item.url)).filter(Boolean));
+    const newlyRetiredKeys = [...currentMediaKeys].filter((key) => !nextMediaKeys.has(key));
+    if (newlyRetiredKeys.length) {
+      names['#retiredMediaKeys'] = 'retiredMediaKeys';
+      values[':retiredMediaKeys'] = [...new Set([...(current.retiredMediaKeys || []), ...newlyRetiredKeys])];
+      sets.push('#retiredMediaKeys = :retiredMediaKeys');
+    }
+  }
+
   let condition = '#owner = :owner';
   if (financialFieldsChanged) {
     names['#reservedCount'] = 'reservedCount';
@@ -1354,16 +1556,21 @@ async function drawRaffle(event, owner) {
   }
 }
 
-async function createImageUpload(event, directory) {
+async function createImageUpload(event, directory, { allowVideo = false } = {}) {
   if (!imagesBucket || !imagesPublicBaseUrl) {
-    return json(500, { message: 'O envio de imagens ainda não está configurado.' });
+    return json(500, { message: 'O envio de mídias ainda não está configurado.' });
   }
   const payload = readBody(event);
   const contentType = payload?.contentType;
   const size = Number(payload?.size);
-  const extension = RAFFLE_IMAGE_TYPES[contentType];
-  if (!extension || !Number.isSafeInteger(size) || size < 1 || size > MAX_RAFFLE_IMAGE_BYTES) {
-    return json(400, { message: 'Envie uma imagem JPG, PNG, WebP ou AVIF de até 5 MB.' });
+  const imageExtension = RAFFLE_IMAGE_TYPES[contentType];
+  const videoExtension = allowVideo ? RAFFLE_VIDEO_TYPES[contentType] : null;
+  const extension = imageExtension || videoExtension;
+  const maximumBytes = videoExtension ? MAX_RAFFLE_VIDEO_BYTES : MAX_RAFFLE_IMAGE_BYTES;
+  if (!extension || !Number.isSafeInteger(size) || size < 1 || size > maximumBytes) {
+    return json(400, { message: allowVideo
+      ? 'Envie uma imagem JPG, PNG, WebP ou AVIF de até 5 MB, ou um vídeo MP4/WebM de até 50 MB.'
+      : 'Envie uma imagem JPG, PNG, WebP ou AVIF de até 5 MB.' });
   }
 
   const key = `${directory}/${randomUUID()}.${extension}`;
@@ -1375,7 +1582,7 @@ async function createImageUpload(event, directory) {
     Conditions: [
       ['eq', '$key', key],
       ['eq', '$Content-Type', contentType],
-      ['content-length-range', 1, MAX_RAFFLE_IMAGE_BYTES],
+      ['content-length-range', 1, maximumBytes],
     ],
   });
   const baseUrl = imagesPublicBaseUrl.replace(/\/+$/, '');
@@ -1387,7 +1594,7 @@ async function createImageUpload(event, directory) {
 }
 
 async function createRaffleImageUpload(event) {
-  return createImageUpload(event, 'raffle-images');
+  return createImageUpload(event, 'raffle-images', { allowVideo: true });
 }
 
 async function createPublicProfileImageUpload(event) {
@@ -1951,7 +2158,7 @@ async function confirmSubmittedProof(order, raffle, owner) {
       UpdateExpression: 'SET #status = :confirmed, #confirmedAt = :confirmedAt, #method = :method, #confirmedBy = :owner, #reviewedAt = :confirmedAt, #proofPending = :false, #reviewStatus = :approved, #reviewHistory = list_append(if_not_exists(#reviewHistory, :empty), :entry) REMOVE #pendingStatus, #expiresAtEpoch',
       ConditionExpression: '(#status = :review OR #status = :reviewExpired) AND #proofKey = :proofKey',
       ExpressionAttributeNames: { '#status': 'status', '#confirmedAt': 'paymentConfirmedAt', '#method': 'paymentConfirmationMethod', '#confirmedBy': 'paymentConfirmedBy', '#reviewedAt': 'paymentProofReviewedAt', '#proofPending': 'paymentProofPending', '#reviewStatus': 'paymentProofReviewStatus', '#reviewHistory': 'paymentProofReviewHistory', '#pendingStatus': 'pendingStatus', '#expiresAtEpoch': 'expiresAtEpoch', '#proofKey': 'paymentProofKey' },
-      ExpressionAttributeValues: { ':confirmed': 'CONFIRMED', ':confirmedAt': confirmedAt, ':method': 'MANUAL_PROOF', ':owner': owner.sub, ':false': false, ':review': 'UNDER_REVIEW', ':reviewExpired': 'UNDER_REVIEW_EXPIRED', ':proofKey': order.paymentProofKey, ':approved': 'APPROVED', ':empty': [], ':entry': [{ status: 'APPROVED', occurredAt: confirmedAt, note: 'Pagamento confirmado pelo organizador após validação do comprovante.', proofKey: order.paymentProofKey }] },
+      ExpressionAttributeValues: { ':confirmed': 'CONFIRMED', ':confirmedAt': confirmedAt, ':method': 'MANUAL_PROOF', ':owner': owner.actorSub, ':false': false, ':review': 'UNDER_REVIEW', ':reviewExpired': 'UNDER_REVIEW_EXPIRED', ':proofKey': order.paymentProofKey, ':approved': 'APPROVED', ':empty': [], ':entry': [{ status: 'APPROVED', occurredAt: confirmedAt, note: 'Pagamento confirmado pelo organizador após validação do comprovante.', proofKey: order.paymentProofKey }] },
     },
   };
   try {
@@ -2087,7 +2294,7 @@ async function confirmRaffleTransactionPayment(event, owner) {
               ':confirmed': 'CONFIRMED',
               ':confirmedAt': confirmedAt,
               ':method': 'MANUAL',
-              ':owner': owner.sub,
+              ':owner': owner.actorSub,
               ':pending': 'PENDING',
               ':raffleId': raffleId,
               ':nowEpoch': nowEpoch,
@@ -2246,11 +2453,13 @@ export const handler = async (event) => {
     console.error('Missing RAFFLES_TABLE environment variable.');
     return json(500, { message: 'A API de rifas do organizador não está configurada.' });
   }
-  const owner = ownerFrom(event);
-  if (!owner) return json(401, { message: 'Sessão do organizador inválida.' });
-
   const routeKey = event.routeKey || `${event.requestContext?.http?.method || event.httpMethod} ${event.rawPath || ''}`;
   try {
+    const owner = await ownerFrom(event);
+    if (!owner) return json(401, { message: 'Sessão do organizador inválida.' });
+    if (routeKey === 'GET /api/v1/organizer/organization') {
+      return json(200, { organization: { organizationCode: owner.organizationCode } });
+    }
     if (routeKey === 'GET /api/v1/organizer/dashboard') return await dashboard(owner.sub);
     if (routeKey === 'GET /api/v1/organizer/finance') return await finance(event, owner.sub);
     if (routeKey === 'GET /api/v1/organizer/settings/raffles') {
@@ -2263,7 +2472,7 @@ export const handler = async (event) => {
     if (routeKey === 'PUT /api/v1/organizer/public-profile') return await saveOrganizerPublicProfile(event, owner);
     if (routeKey === 'PUT /api/v1/organizer/home-featured-raffle') return await setHomeFeaturedRaffle(event, owner);
     if (routeKey === 'GET /api/v1/organizer/audit') return await listAuditEvents(event, owner);
-    if (routeKey === 'GET /api/v1/organizer/support-tickets') return await listSupportTickets(event, owner.sub);
+    if (routeKey === 'GET /api/v1/organizer/support-tickets') return await listSupportTickets(event, owner.actorSub);
     if (routeKey === 'POST /api/v1/organizer/support-tickets') return await createSupportTicket(event, owner);
     if (routeKey === 'GET /api/v1/organizer/marketing/contacts') return await marketingContacts(owner.sub);
     if (routeKey === 'POST /api/v1/organizer/marketing/contacts') return await assignMarketingContacts(event, owner);

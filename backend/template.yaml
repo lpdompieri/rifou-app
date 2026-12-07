@@ -1,18 +1,18 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: API pública e painel do RIFOU — organiza rifas por proprietário Cognito e consulta o DynamoDB por índices.
+Description: API pública e painel do RIFOU — organiza rifas por organização e consulta o DynamoDB por índices.
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
   com.aws.cloudformation.Context:
-    arch: Next.js BFF -> HTTP API JWT -> Lambdas -> DynamoDB; Cognito administra os organizadores e o índice por sub isola as rifas.
+    arch: Next.js BFF -> HTTP API JWT -> Lambdas -> DynamoDB; Cognito identifica os usuários, associados a organizações que compartilham a gestão das rifas.
     must:
       - Respostas públicas não podem incluir dados pessoais de participantes.
       - Transação, estados dos números e contador de reservas devem gravar ou falhar juntos.
       - Confirmação manual só pode converter uma reserva PENDING ainda válida; pedido, números e contadores mudam atomicamente.
       - Pix gerado por esta stack é fictício e não pode ser apresentado como cobrança válida.
-      - O bucket de imagens permanece privado; imagens públicas são entregues somente pelo CloudFront com OAC.
+      - O bucket de mídias permanece privado; fotos e vídeos públicos são entregues somente pelo CloudFront com OAC.
           - Cada organizador administra os destaques do próprio perfil público; a Home da plataforma não usa destaque global.
       - O valor do prêmio deve ser igual ao preço unitário multiplicado pela quantidade de números.
       - Ações mutáveis do organizador devem registrar auditoria e gravar histórico junto com a alteração de negócio.
@@ -147,6 +147,10 @@ Resources:
           AttributeType: S
         - AttributeName: completionAtEpoch
           AttributeType: N
+        - AttributeName: mediaCleanupStatus
+          AttributeType: S
+        - AttributeName: mediaCleanupCreatedAt
+          AttributeType: S
       KeySchema:
         - AttributeName: raffleId
           KeyType: HASH
@@ -183,6 +187,14 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+        - IndexName: RafflesByMediaCleanupIndex
+          KeySchema:
+            - AttributeName: mediaCleanupStatus
+              KeyType: HASH
+            - AttributeName: mediaCleanupCreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
 
   RaffleAppConfigTable:
     Type: AWS::DynamoDB::Table
@@ -210,10 +222,10 @@ Resources:
     UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
-        why: Armazena imagens enviadas pelos organizadores em bucket privado; leitura pública ocorre pela distribuição CloudFront e gravação usa POST assinado de curta duração.
+        why: Armazena fotos e vídeos enviados pelos organizadores em bucket privado; leitura pública ocorre pela distribuição CloudFront e gravação usa POST assinado de curta duração.
         must:
           - Todo acesso público direto ao bucket permanece bloqueado.
-          - Apenas CloudFront OAC lê imagens e apenas a Lambda autenticada emite permissões de gravação.
+          - Apenas CloudFront OAC lê mídias e apenas a Lambda autenticada emite permissões de gravação.
           - HTTPS obrigatório e criptografia padrão SSE-S3 habilitada.
     Properties:
       PublicAccessBlockConfiguration:
@@ -260,7 +272,7 @@ Resources:
     Properties:
       CachePolicyConfig:
         Name: !Sub rifou-images-cache-${EnvironmentName}
-        Comment: Cache de imagens imutáveis do catálogo público do RIFOU.
+        Comment: Cache de mídias imutáveis do catálogo público do RIFOU.
         DefaultTTL: 86400
         MaxTTL: 31536000
         MinTTL: 0
@@ -278,7 +290,7 @@ Resources:
     Type: AWS::CloudFront::Distribution
     Metadata:
       com.aws.cloudformation.Context:
-        why: Serve imagens públicas com cache e HTTPS sem tornar o bucket S3 público.
+        why: Serve fotos e vídeos públicos com cache e HTTPS sem tornar o bucket S3 público.
         must:
           - A origem é o bucket regional privado e usa RaffleImagesOriginAccessControl.
           - Visualizadores recebem somente GET e HEAD por HTTPS.
@@ -438,7 +450,7 @@ Resources:
         why: Registro imutável das ações do organizador; índices permitem consultar a trilha por conta ou por rifa sem Scan.
         must:
           - Eventos são gravados pela Lambda autenticada e junto com a alteração de negócio na mesma transação.
-          - A API do organizador permite consultar somente eventos da própria conta.
+          - Eventos são consultados por organização e registram o usuário que executou cada ação.
     Properties:
       TableName: !Sub rifou-audit-events-${EnvironmentName}
       BillingMode: PAY_PER_REQUEST
@@ -571,6 +583,8 @@ Resources:
           AttributeType: S
         - AttributeName: createdAt
           AttributeType: S
+        - AttributeName: email
+          AttributeType: S
       KeySchema:
         - AttributeName: requestId
           KeyType: HASH
@@ -583,9 +597,45 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+        - IndexName: AccessRequestsByEmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
       TimeToLiveSpecification:
         AttributeName: expiresAt
         Enabled: true
+
+  OrganizationsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub rifou-organizations-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: organizationCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: organizationCode
+          KeyType: HASH
+
+  OrganizerMembershipsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub rifou-organizer-memberships-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: organizerSub
+          AttributeType: S
+      KeySchema:
+        - AttributeName: organizerSub
+          KeyType: HASH
 
   GetRafflesFunction:
     Type: AWS::Serverless::Function
@@ -674,6 +724,10 @@ Resources:
           ORGANIZER_PROFILES_TABLE: !Ref OrganizerProfilesTable
           ORGANIZER_CONTACTS_TABLE: !Ref OrganizerContactsTable
           ORGANIZER_RAFFLES_INDEX: OrganizerRafflesByOwnerIndex
+          ORGANIZATIONS_TABLE: !Ref OrganizationsTable
+          ORGANIZER_MEMBERSHIPS_TABLE: !Ref OrganizerMembershipsTable
+          ACCESS_REQUESTS_TABLE: !Ref OrganizerAccessRequestsTable
+          ACCESS_REQUESTS_BY_EMAIL_INDEX: AccessRequestsByEmailIndex
           RAFFLE_TRANSACTIONS_INDEX: RaffleTransactionsByCreatedAtIndex
           FEATURED_RAFFLES_INDEX: FeaturedRafflesIndex
           RAFFLE_IMAGES_BUCKET: !Ref RaffleImagesBucket
@@ -713,6 +767,19 @@ Resources:
                 - dynamodb:GetItem
                 - dynamodb:PutItem
               Resource: !GetAtt OrganizerProfilesTable.Arn
+            - Sid: ResolveOrganizerOrganizationMembership
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt OrganizationsTable.Arn
+                - !GetAtt OrganizerMembershipsTable.Arn
+            - Sid: FindPendingOrganizerJoinRequestsByEmail
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub '${OrganizerAccessRequestsTable.Arn}/index/AccessRequestsByEmailIndex'
             - Sid: ManageOrganizerContactListAssignments
               Effect: Allow
               Action:
@@ -785,6 +852,14 @@ Resources:
                 - dynamodb:UpdateItem
               Resource: !GetAtt RaffleParticipantLimitsTable.Arn
       Events:
+        GetOrganizerOrganization:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref RafflesApi
+            Path: /api/v1/organizer/organization
+            Method: GET
+            Auth:
+              Authorizer: OrganizerJwtAuthorizer
         GetOrganizerDashboard:
           Type: HttpApi
           Properties:
@@ -1160,6 +1235,7 @@ Resources:
       Environment:
         Variables:
           ACCESS_REQUESTS_TABLE: !Ref OrganizerAccessRequestsTable
+          ORGANIZATIONS_TABLE: !Ref OrganizationsTable
       Policies:
         - AWSLambdaBasicExecutionRole
         - Version: '2012-10-17'
@@ -1169,6 +1245,11 @@ Resources:
               Action:
                 - dynamodb:PutItem
               Resource: !GetAtt OrganizerAccessRequestsTable.Arn
+            - Sid: ValidateRequestedOrganizationCode
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt OrganizationsTable.Arn
       Events:
         CreateOrganizerAccessRequest:
           Type: HttpApi
@@ -1233,7 +1314,7 @@ Resources:
       FunctionName: !Sub rifou-complete-drawn-raffles-${EnvironmentName}
       CodeUri: src/functions/complete-drawn-raffles/
       Handler: index.handler
-      Timeout: 30
+      Timeout: 120
       MemorySize: 256
       Environment:
         Variables:
@@ -1242,6 +1323,8 @@ Resources:
           AUDIT_EVENTS_TABLE: !Ref RaffleAuditEventsTable
           COMPLETION_INDEX: RafflesByCompletionIndex
           PUBLIC_RAFFLES_INDEX: PublicRafflesIndex
+          MEDIA_CLEANUP_INDEX: RafflesByMediaCleanupIndex
+          RAFFLE_IMAGES_BUCKET: !Ref RaffleImagesBucket
       Policies:
         - AWSLambdaBasicExecutionRole
         - Version: '2012-10-17'
@@ -1253,6 +1336,7 @@ Resources:
               Resource:
                 - !Sub '${RafflesTable.Arn}/index/RafflesByCompletionIndex'
                 - !Sub '${RafflesTable.Arn}/index/PublicRafflesIndex'
+                - !Sub '${RafflesTable.Arn}/index/RafflesByMediaCleanupIndex'
             - Sid: ReadCompletionSettings
               Effect: Allow
               Action:
@@ -1263,6 +1347,20 @@ Resources:
               Action:
                 - dynamodb:UpdateItem
               Resource: !GetAtt RafflesTable.Arn
+            - Sid: FindCompletedRaffleMediaVersions
+              Effect: Allow
+              Action:
+                - s3:ListBucketVersions
+              Resource: !GetAtt RaffleImagesBucket.Arn
+              Condition:
+                StringLike:
+                  s3:prefix:
+                    - raffle-images/*
+            - Sid: DeleteCompletedRaffleMediaVersions
+              Effect: Allow
+              Action:
+                - s3:DeleteObjectVersion
+              Resource: !Sub '${RaffleImagesBucket.Arn}/raffle-images/*'
             - Sid: RecordAutomaticCompletions
               Effect: Allow
               Action:
@@ -1332,10 +1430,10 @@ Outputs:
     Description: Nome da Lambda autenticada de dashboard e gestão de rifas.
     Value: !Ref OrganizerRafflesFunction
   RaffleImagesBucketName:
-    Description: Nome do bucket privado das imagens enviadas aos prêmios.
+    Description: Nome do bucket privado das fotos e vídeos enviados aos prêmios.
     Value: !Ref RaffleImagesBucket
   RaffleImagesDistributionDomain:
-    Description: Domínio público do CloudFront para servir imagens das rifas.
+    Description: Domínio público do CloudFront para servir fotos e vídeos das rifas.
     Value: !GetAtt RaffleImagesDistribution.DomainName
   RaffleAppConfigTableName:
     Description: Nome da tabela com a seleção global de destaque da home.

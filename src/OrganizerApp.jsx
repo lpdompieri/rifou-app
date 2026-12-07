@@ -152,6 +152,10 @@ function normalizeOrganizerRaffle(item) {
   return {
     ...item,
     id: item.id || item.raffleId,
+    media: Array.isArray(item.media) && item.media.length
+      ? item.media
+      : (item.image ? [{ type: 'IMAGE', url: item.image, alt: item.imageAlt || item.title || '' }] : []),
+    featuredMediaIndex: Number.isInteger(item.featuredMediaIndex) ? item.featuredMediaIndex : 0,
     numbers: String(numberCount),
     numberCount,
     maxNumbersPerUser,
@@ -190,14 +194,14 @@ async function uploadRaffleImage(file, uploadEndpoint = '/api/organizador/raffle
     body: JSON.stringify({ contentType: file.type, size: file.size }),
   });
   if (!upload.uploadUrl || !upload.fields || !upload.imageUrl) {
-    throw new Error('A autorização do upload de imagem veio incompleta.');
+    throw new Error('A autorização do upload de mídia veio incompleta.');
   }
 
   const formData = new FormData();
   Object.entries(upload.fields).forEach(([name, value]) => formData.append(name, value));
   formData.append('file', file);
   const response = await fetch(upload.uploadUrl, { method: 'POST', body: formData });
-  if (!response.ok) throw new Error('Não foi possível enviar a imagem. Confira o arquivo e tente novamente.');
+  if (!response.ok) throw new Error('Não foi possível enviar o arquivo. Confira o formato e o tamanho, e tente novamente.');
   return upload.imageUrl;
 }
 
@@ -401,6 +405,7 @@ function RequestOrganizerAccess() {
     const email = String(formData.get('email') || '').trim();
     const name = String(formData.get('name') || '').trim();
     const phone = String(formData.get('phone') || '').replace(/\D/g, '');
+    const organizationCode = String(formData.get('organizationCode') || '').trim().toUpperCase().replace(/\s+/g, '');
     if (name.length < 3 || !/^\S+@\S+\.\S+$/.test(email) || phone.length < 10) {
       setError('Confira seu nome, e-mail e WhatsApp com DDD.');
       return;
@@ -408,7 +413,7 @@ function RequestOrganizerAccess() {
     setError('');
     setSubmitting(true);
     try {
-      await postJson('/api/organizador/access-requests', { name, email, phone });
+      await postJson('/api/organizador/access-requests', { name, email, phone, organizationCode });
       setSubmitted(true);
     } catch (requestError) {
       setError(requestError.message);
@@ -426,6 +431,7 @@ function RequestOrganizerAccess() {
           <label className="organizer-field"><span>Nome completo</span><input name="name" autoComplete="name" placeholder="Seu nome" /></label>
           <label className="organizer-field"><span>E-mail</span><input name="email" type="email" autoComplete="email" placeholder="voce@exemplo.com" /></label>
           <label className="organizer-field"><span>WhatsApp com DDD</span><input name="phone" type="tel" inputMode="tel" autoComplete="tel" placeholder="(11) 99999-9999" /></label>
+          <label className="organizer-field"><span>Já faz parte de uma organização? Código (opcional)</span><input name="organizationCode" autoComplete="off" autoCapitalize="characters" maxLength={19} placeholder="RF-0000000000000000" /><small>Peça o código ao responsável pela organização. Se deixar em branco, criaremos uma organização para você.</small></label>
           {error && <p className="organizer-auth__error" role="alert">{error}</p>}
           <button className="button button--full organizer-auth__submit" type="submit" disabled={submitting}>{submitting ? 'Enviando...' : 'Solicitar acesso'} <DashIcon name="arrow" size={18} /></button>
           <p className="organizer-auth__demo-note">Sua solicitação será analisada pela equipe do RIFOU antes da criação do acesso.</p>
@@ -503,7 +509,7 @@ function OrganizerDashboard({ user, onUserUpdate }) {
     }
   };
 
-  const saveRaffle = async (event) => {
+  const saveRaffle = async (event, mediaDraft) => {
     event.preventDefault();
     if (editingRaffle?.status === 'Sorteada' || editingRaffle?.status === 'Concluída' || editingRaffle?.drawResult) {
       setNotice('Rifas sorteadas ou concluídas não podem mais ser editadas.');
@@ -511,8 +517,13 @@ function OrganizerDashboard({ user, onUserUpdate }) {
     }
     const formData = new FormData(event.currentTarget);
     const payload = formRafflePayload(formData, displayName);
-    const imageFile = formData.get('imageFile');
-    const hasImageFile = imageFile instanceof File && imageFile.size > 0;
+    const mediaItems = Array.isArray(mediaDraft?.mediaItems) ? mediaDraft.mediaItems : [];
+    const featuredMediaIndex = Number(mediaDraft?.featuredMediaIndex);
+    if (!mediaItems.length || mediaItems.length > 4 || !mediaItems.some((item) => item.type === 'IMAGE')
+      || !Number.isInteger(featuredMediaIndex) || mediaItems[featuredMediaIndex]?.type !== 'IMAGE') {
+      setNotice('Adicione de 1 a 4 mídias e escolha uma imagem para a capa da rifa.');
+      return;
+    }
     if (!Number.isSafeInteger(payload.numberCount) || !Number.isSafeInteger(payload.maxNumbersPerUser)
       || payload.maxNumbersPerUser > Math.min(97, payload.numberCount)) {
       setNotice('O limite por participante deve ser menor ou igual à quantidade de números da rifa.');
@@ -526,7 +537,17 @@ function OrganizerDashboard({ user, onUserUpdate }) {
     setSaving(true);
     setNotice('');
     try {
-      if (hasImageFile) payload.image = await uploadRaffleImage(imageFile);
+      payload.media = await Promise.all(mediaItems.map(async (item) => ({
+        type: item.type,
+        url: Number.isInteger(item.fileIndex)
+          ? await uploadRaffleImage(mediaDraft.files[item.fileIndex])
+          : item.url,
+        alt: item.alt || '',
+      })));
+      payload.featuredMediaIndex = featuredMediaIndex;
+      payload.image = payload.media[featuredMediaIndex].url;
+      payload.imageAlt = String(formData.get('imageAlt') || '').trim() || payload.media[featuredMediaIndex].alt || payload.title;
+      payload.media[featuredMediaIndex].alt = payload.imageAlt;
       const result = editingRaffle
         ? await organizerApi(`/api/organizador/raffles/${encodeURIComponent(editingRaffle.id)}`, {
           method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
@@ -1669,6 +1690,7 @@ function SupportSection({ raffles }) {
 
 function SettingsSection({ user, setNotice, onProfileUpdated }) {
   const [profile, setProfile] = useState({ name: user?.name || '', email: user?.email || '', phone: '', phoneVerified: false });
+  const [organization, setOrganization] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [verificationCode, setVerificationCode] = useState('');
@@ -1686,6 +1708,14 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
       .then((result) => { if (!cancelled && result.profile) setProfile(result.profile); })
       .catch((error) => { if (!cancelled) setNotice(error.message || 'Não foi possível carregar o perfil.'); })
       .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [setNotice]);
+
+  useEffect(() => {
+    let cancelled = false;
+    organizerApi('/api/organizador/organization')
+      .then((result) => { if (!cancelled) setOrganization(result.organization || null); })
+      .catch((error) => { if (!cancelled) setNotice(error.message || 'Não foi possível carregar a organização.'); });
     return () => { cancelled = true; };
   }, [setNotice]);
 
@@ -1743,6 +1773,16 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
       setNotice(error.message || 'Não foi possível verificar o telefone.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const copyOrganizationCode = async () => {
+    if (!organization?.organizationCode) return;
+    try {
+      await navigator.clipboard.writeText(organization.organizationCode);
+      setNotice('Código da organização copiado. Compartilhe com quem também vai gerenciar suas rifas.');
+    } catch {
+      setNotice('Não foi possível copiar o código. Selecione e copie o texto exibido.');
     }
   };
 
@@ -1819,6 +1859,13 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
         {profile.phone && <small className={profile.phoneVerified ? 'dashboard-profile-verified' : 'dashboard-profile-unverified'}>{profile.phoneVerified ? 'Telefone verificado' : 'Telefone ainda não verificado'}</small>}
         <button className="button" type="submit" disabled={loading || saving}>{saving ? 'Salvando...' : 'Salvar alterações'}</button>
       </form>
+      <section className="dashboard-card dashboard-settings-card dashboard-organization-card">
+        <h2>Organização</h2>
+        <p>Os usuários vinculados a esta organização compartilham as mesmas rifas, configurações e histórico de auditoria.</p>
+        <div className="dashboard-organization-code"><span>ID da organização</span><code>{organization?.organizationCode || 'Carregando…'}</code></div>
+        <button className="button" type="button" onClick={copyOrganizationCode} disabled={!organization?.organizationCode}>Copiar ID</button>
+        <small>Compartilhe este ID somente com as pessoas que devem ter acesso para criar e gerenciar as rifas da organização.</small>
+      </section>
       <form className="dashboard-card dashboard-settings-card" onSubmit={saveRaffleSettings}>
         <h2>Conclusão automática das rifas</h2>
         <p>Depois do sorteio, a campanha continua visível no histórico público pelo prazo configurado. Ao final, passa para Concluída e fica privada, disponível apenas no painel do criador.</p>
@@ -1904,6 +1951,24 @@ function PublicProfileSection({ raffles, setNotice }) {
 }
 
 function CreateRaffleSection({ raffle, onSubmit, onCancel, saving }) {
+  const [mediaItems, setMediaItems] = useState(() => {
+    const savedMedia = Array.isArray(raffle?.media) && raffle.media.length
+      ? raffle.media
+      : (raffle?.image ? [{ type: 'IMAGE', url: raffle.image, alt: raffle.imageAlt || '' }] : []);
+    return savedMedia.map((item, index) => ({ ...item, id: `saved-${raffle?.id || 'new'}-${index}` }));
+  });
+  const [mediaFiles, setMediaFiles] = useState([]);
+  const [featuredMediaId, setFeaturedMediaId] = useState(() => {
+    const savedMedia = Array.isArray(raffle?.media) && raffle.media.length
+      ? raffle.media
+      : (raffle?.image ? [{ type: 'IMAGE', url: raffle.image }] : []);
+    const requestedIndex = Number.isInteger(raffle?.featuredMediaIndex) ? raffle.featuredMediaIndex : -1;
+    const preferred = savedMedia[requestedIndex]?.type === 'IMAGE' ? requestedIndex : savedMedia.findIndex((item) => item.type === 'IMAGE');
+    return savedMedia[preferred]?.type === 'IMAGE' ? `saved-${raffle?.id || 'new'}-${preferred}` : '';
+  });
+  const [featuredImageAlt, setFeaturedImageAlt] = useState(raffle?.imageAlt || '');
+  const [mediaError, setMediaError] = useState('');
+  const mediaPreviewUrls = useRef(new Set());
   const unitPriceInCents = raffle ? Number(raffle.priceInCents || 0) : 1000;
   const numberCount = raffle?.numberCount || 100;
   const initialPrizeValueInCents = Number(raffle?.prizeValueInCents) || unitPriceInCents * numberCount;
@@ -1913,8 +1978,8 @@ function CreateRaffleSection({ raffle, onSubmit, onCancel, saving }) {
   const [unitPriceValue, setUnitPriceValue] = useState(formatCurrencyField(unitPriceInCents));
   const [numberCountValue, setNumberCountValue] = useState(String(numberCount));
   const [formStatus, setFormStatus] = useState(raffleStatusValue);
-  const [selectedImageName, setSelectedImageName] = useState('');
   const [pricingError, setPricingError] = useState('');
+  const featuredMediaIndex = mediaItems.findIndex((item) => item.id === featuredMediaId);
   const calculatedUnitPriceInCents = parseCurrencyToCents(unitPriceValue);
   const parsedNumberCount = Number(numberCountValue);
   const lockedUnitPriceInCents = Number(raffle?.priceInCents || 0);
@@ -1922,6 +1987,77 @@ function CreateRaffleSection({ raffle, onSubmit, onCancel, saving }) {
   const currentUnitPriceInCents = financialsLocked ? lockedUnitPriceInCents : calculatedUnitPriceInCents;
   const currentNumberCount = financialsLocked ? lockedNumberCount : parsedNumberCount;
   const currentNumberCountValue = String(currentNumberCount);
+  useEffect(() => () => {
+    mediaPreviewUrls.current.forEach((previewUrl) => URL.revokeObjectURL(previewUrl));
+    mediaPreviewUrls.current.clear();
+  }, []);
+  const addMediaFiles = (event) => {
+    const incoming = Array.from(event.target.files || []);
+    event.target.value = '';
+    const remaining = Math.max(0, 4 - mediaItems.length);
+    const accepted = [];
+    for (const file of incoming) {
+      const isImage = ['image/jpeg', 'image/png', 'image/webp', 'image/avif'].includes(file.type);
+      const isVideo = ['video/mp4', 'video/webm'].includes(file.type);
+      const sizeIsValid = file.size > 0 && file.size <= (isVideo ? 50 : 5) * 1024 * 1024;
+      if ((!isImage && !isVideo) || !sizeIsValid) {
+        setMediaError('Imagens: JPG, PNG, WebP ou AVIF até 5 MB. Vídeos: MP4 ou WebM até 50 MB.');
+        continue;
+      }
+      if (accepted.length >= remaining) {
+        setMediaError('A rifa pode ter no máximo quatro imagens e vídeos no total.');
+        break;
+      }
+      accepted.push(file);
+    }
+    if (!accepted.length) return;
+    const fileOffset = mediaFiles.length;
+    const additions = accepted.map((file, index) => {
+      const previewUrl = URL.createObjectURL(file);
+      mediaPreviewUrls.current.add(previewUrl);
+      const type = file.type.startsWith('video/') ? 'VIDEO' : 'IMAGE';
+      return {
+        id: `new-${Date.now()}-${fileOffset + index}`,
+        type,
+        fileIndex: fileOffset + index,
+        name: file.name,
+        alt: file.name.replace(/\.[^.]+$/, '').slice(0, 200),
+        previewUrl,
+      };
+    });
+    setMediaFiles((current) => [...current, ...accepted]);
+    setMediaItems((current) => [...current, ...additions]);
+    if (!featuredMediaId) {
+      const firstImage = additions.find((item) => item.type === 'IMAGE');
+      if (firstImage) {
+        setFeaturedMediaId(firstImage.id);
+        setFeaturedImageAlt(firstImage.alt);
+      }
+    }
+    setMediaError('');
+  };
+  const removeMediaItem = (item) => {
+    setMediaItems((current) => current
+      .filter((entry) => entry.id !== item.id)
+      .map((entry) => Number.isInteger(entry.fileIndex) && entry.fileIndex > item.fileIndex
+        ? { ...entry, fileIndex: entry.fileIndex - 1 }
+        : entry));
+    if (Number.isInteger(item.fileIndex)) setMediaFiles((current) => current.filter((_, index) => index !== item.fileIndex));
+    if (item.previewUrl) {
+      URL.revokeObjectURL(item.previewUrl);
+      mediaPreviewUrls.current.delete(item.previewUrl);
+    }
+    if (featuredMediaId === item.id) {
+      const nextImage = mediaItems.find((entry) => entry.id !== item.id && entry.type === 'IMAGE');
+      setFeaturedMediaId(nextImage?.id || '');
+      setFeaturedImageAlt(nextImage?.alt || '');
+    }
+    setMediaError('');
+  };
+  const selectFeaturedImage = (item) => {
+    setFeaturedMediaId(item.id);
+    setFeaturedImageAlt(item.alt || raffle?.title || '');
+  };
   const prizeValueInCents = financialsLocked
     ? lockedUnitPriceInCents * lockedNumberCount
     : parseCurrencyToCents(prizeValueValue);
@@ -1967,7 +2103,7 @@ function CreateRaffleSection({ raffle, onSubmit, onCancel, saving }) {
     }
   };
 
-  return <><DashboardHeading eyebrow={raffle ? 'Editar campanha' : 'Nova campanha'} title={raffle ? 'Editar rifa' : 'Criar rifa'} description="Cadastre e mantenha atualizadas as informações da sua campanha." /><form className="dashboard-card dashboard-create-form" onSubmit={onSubmit}>
+  return <><DashboardHeading eyebrow={raffle ? 'Editar campanha' : 'Nova campanha'} title={raffle ? 'Editar rifa' : 'Criar rifa'} description="Cadastre e mantenha atualizadas as informações da sua campanha." /><form className="dashboard-card dashboard-create-form" onSubmit={(event) => onSubmit(event, { mediaItems, files: mediaFiles, featuredMediaIndex })}>
     <label className="organizer-field"><span>Nome da rifa</span><input name="title" defaultValue={raffle?.title || ''} placeholder="Ex.: Smartphone Pro 256 GB" minLength={4} maxLength={120} required /></label>
     <label className="organizer-field"><span>Descrição</span><textarea name="description" defaultValue={raffle?.description || ''} placeholder="Descreva o prêmio e as informações da campanha." minLength={4} maxLength={2000} rows={4} required /></label>
     {financialsLocked && <p className="dashboard-create-form__locked-note">A primeira reserva bloqueou o valor total, o preço por número e a quantidade. Esses dados permanecem travados mesmo depois que uma reserva expira; descrição, imagem e destaque podem ser atualizados.</p>}
@@ -1978,8 +2114,26 @@ function CreateRaffleSection({ raffle, onSubmit, onCancel, saving }) {
     {pricingError && !financialsLocked && <p className="dashboard-create-form__locked-note dashboard-create-form__validation" role="alert">{pricingError}</p>}
     <label className="organizer-field"><span>Quantidade de números</span>{financialsLocked ? <><input type="number" value={currentNumberCountValue} disabled /><input type="hidden" name="numbers" value={currentNumberCountValue} /><small>Travada após a primeira reserva.</small></> : <input name="numbers" type="number" min="10" max="1000000" value={numberCountValue} onChange={(event) => updateNumberCount(event.target.value)} required />}</label>
     <label className="organizer-field"><span>Máximo de números por participante</span><input name="maxNumbersPerUser" type="number" min="1" max="97" defaultValue={raffle?.maxNumbersPerUser || 2} required /><small>Limite acumulado por telefone nesta rifa, incluindo reservas e compras confirmadas. Não pode superar a quantidade de números.</small></label>
-    <label className="organizer-field"><span>Imagem do prêmio</span><span className="dashboard-image-upload"><input className="dashboard-image-upload__input" aria-label="Selecionar imagem do prêmio" name="imageFile" type="file" accept="image/jpeg,image/png,image/webp,image/avif" onChange={(event) => setSelectedImageName(event.target.files?.[0]?.name || '')} required={!raffle?.image} /><span className="dashboard-image-upload__icon"><DashIcon name="upload" size={20} /></span><span className="dashboard-image-upload__copy"><strong>{selectedImageName || (raffle?.image ? 'Substituir imagem atual' : 'Escolha uma imagem para o prêmio')}</strong><small>{selectedImageName ? 'Arquivo selecionado. Clique para trocar.' : 'JPG, PNG, WebP ou AVIF · até 5 MB'}</small></span><span className="dashboard-image-upload__button">{selectedImageName ? 'Trocar imagem' : 'Escolher arquivo'}</span></span>{raffle?.image && <><input type="hidden" name="image" defaultValue={raffle.image} /><img className="dashboard-image-preview" src={raffle.image} alt={raffle.imageAlt || ''} /></>}</label>
-    <label className="organizer-field"><span>Texto alternativo da imagem</span><input name="imageAlt" type="text" defaultValue={raffle?.imageAlt || ''} maxLength={200} placeholder="Descrição da imagem" /></label>
+    <section className="organizer-field dashboard-media-field" aria-labelledby="raffle-media-label">
+      <span id="raffle-media-label">Fotos e vídeo do prêmio</span>
+      <small>Adicione até quatro mídias. Escolha uma imagem para aparecer como capa. Imagens até 5 MB; vídeos MP4 ou WebM até 50 MB.</small>
+      <label className={`dashboard-image-upload${mediaItems.length >= 4 ? ' dashboard-image-upload--disabled' : ''}`}>
+        <input className="dashboard-image-upload__input" aria-label="Selecionar fotos e vídeos do prêmio" type="file" accept="image/jpeg,image/png,image/webp,image/avif,video/mp4,video/webm" multiple disabled={mediaItems.length >= 4} onChange={addMediaFiles} />
+        <span className="dashboard-image-upload__icon"><DashIcon name="upload" size={20} /></span>
+        <span className="dashboard-image-upload__copy"><strong>{mediaItems.length >= 4 ? 'Limite de mídias atingido' : 'Escolha fotos ou vídeos para o prêmio'}</strong><small>{mediaItems.length} de 4 mídias · JPG, PNG, WebP, AVIF, MP4 ou WebM</small></span>
+        <span className="dashboard-image-upload__button">Adicionar</span>
+      </label>
+      {mediaError && <p className="dashboard-create-form__locked-note dashboard-create-form__validation" role="alert">{mediaError}</p>}
+      {mediaItems.length > 0 && <div className="dashboard-media-list">{mediaItems.map((item, index) => <article className={`dashboard-media-item${featuredMediaId === item.id ? ' dashboard-media-item--featured' : ''}`} key={item.id}>
+        <div className="dashboard-media-item__preview">{item.type === 'VIDEO'
+          ? <div className="dashboard-media-item__video"><span aria-hidden="true">▶</span><small>VÍDEO</small></div>
+          : <img src={item.previewUrl || item.url} alt={item.alt || `Imagem ${index + 1} do prêmio`} />}</div>
+        <div className="dashboard-media-item__copy"><strong>{item.name || (item.type === 'VIDEO' ? `Vídeo ${index + 1}` : `Imagem ${index + 1}`)}</strong><small>{item.type === 'VIDEO' ? 'Vídeo' : 'Imagem'}{featuredMediaId === item.id ? ' · Capa da rifa' : ''}</small></div>
+        {item.type === 'IMAGE' && <label className="dashboard-media-item__featured"><input type="radio" name="featuredMedia" checked={featuredMediaId === item.id} onChange={() => selectFeaturedImage(item)} /><span>Usar como capa</span></label>}
+        <button className="dashboard-media-item__remove" type="button" aria-label={`Remover ${item.name || `mídia ${index + 1}`}`} onClick={() => removeMediaItem(item)}>Remover</button>
+      </article>)}</div>}
+    </section>
+    <label className="organizer-field"><span>Texto alternativo da imagem de capa</span><input name="imageAlt" type="text" value={featuredImageAlt} onChange={(event) => setFeaturedImageAlt(event.target.value)} maxLength={200} placeholder="Descrição da imagem de capa" /></label>
     <div className="dashboard-form-row"><label className="organizer-field"><span>Data prevista do sorteio</span><input name="date" type="date" defaultValue={raffle?.drawingDate || ''} /></label><label className="organizer-field"><span>Status</span><select name="status" value={formStatus} onChange={(event) => updateStatus(event.target.value)}><option value="DRAFT" disabled={Boolean(raffle?.drawResult)}>Rascunho</option><option value="ACTIVE" disabled={Boolean(raffle?.drawResult)}>Ativa e pública</option><option value="INACTIVE">Inativa</option>{raffle?.drawResult && <option value="DRAWN">Sorteada</option>}</select>{raffle?.drawResult && <small>Uma rifa sorteada não pode ser reativada. Você pode mantê-la no histórico ou inativá-la.</small>}</label></div>
     <p className="dashboard-create-form__note">Ao escolher “Ativa e pública”, a rifa aparece no catálogo. Após a primeira reserva, o preço e a quantidade ficam travados permanentemente.</p>
     <div className="dashboard-create-form__actions"><button className="dashboard-period" type="button" onClick={onCancel} disabled={saving}>Cancelar</button><button className="button" type="submit" disabled={saving || Boolean(pricingError)}>{saving ? 'Salvando...' : <><DashIcon name={raffle ? 'check' : 'plus'} size={17} /> {raffle ? 'Salvar alterações' : 'Criar rifa'}</>}</button></div>

@@ -58,6 +58,10 @@ function toPublicRaffle(item) {
     id: item.raffleId,
     image: item.image,
     imageAlt: item.imageAlt,
+    media: Array.isArray(item.media) && item.media.length
+      ? item.media
+      : (item.image ? [{ type: 'IMAGE', url: item.image, alt: item.imageAlt || item.title || '' }] : []),
+    featuredMediaIndex: Number.isInteger(item.featuredMediaIndex) ? item.featuredMediaIndex : 0,
     organizer: item.organizer,
     title: item.title,
     description: item.description,
