@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
 
 const accessRequestsTable = process.env.ACCESS_REQUESTS_TABLE;
+const organizationsTable = process.env.ORGANIZATIONS_TABLE;
 const dynamo = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const RETENTION_DAYS = 180;
 
@@ -46,7 +47,12 @@ function normalizeRequest(payload) {
     return null;
   }
 
-  return { name, email, phone: `+55${phoneDigits}` };
+  const organizationCode = typeof payload?.organizationCode === 'string'
+    ? payload.organizationCode.trim().toUpperCase().replace(/\s+/g, '')
+    : '';
+  if (organizationCode && !/^RF-[A-F0-9]{16}$/.test(organizationCode)) return null;
+
+  return { name, email, phone: `+55${phoneDigits}`, ...(organizationCode ? { organizationCode } : {}) };
 }
 
 export const handler = async (event) => {
@@ -57,7 +63,28 @@ export const handler = async (event) => {
 
   const request = normalizeRequest(readBody(event));
   if (!request) {
-    return json(400, { message: 'Confira seu nome, e-mail e WhatsApp com DDD.' });
+    return json(400, { message: 'Confira seu nome, e-mail, WhatsApp com DDD e o código da organização.' });
+  }
+
+  let organizationId;
+  if (request.organizationCode) {
+    if (!organizationsTable) {
+      console.error('Missing organizations table environment variable.');
+      return json(500, { message: 'Não foi possível validar o código da organização agora.' });
+    }
+    const organizationResult = await dynamo.send(new GetCommand({
+      TableName: organizationsTable,
+      Key: { organizationCode: request.organizationCode },
+      ConsistentRead: true,
+    })).catch((error) => {
+      console.error('Failed to validate organizer organization code.', { name: error?.name || 'UnknownError' });
+      return null;
+    });
+    if (!organizationResult) return json(500, { message: 'Não foi possível validar o código da organização agora.' });
+    if (!organizationResult.Item?.organizationId) {
+      return json(400, { message: 'Código da organização não encontrado. Confira o código ou deixe o campo em branco para criar uma nova organização.' });
+    }
+    organizationId = organizationResult.Item.organizationId;
   }
 
   const requestId = randomUUID();
@@ -69,7 +96,10 @@ export const handler = async (event) => {
       TableName: accessRequestsTable,
       Item: {
         requestId,
-        ...request,
+        name: request.name,
+        email: request.email,
+        phone: request.phone,
+        ...(request.organizationCode ? { organizationCode: request.organizationCode, organizationId } : {}),
         status: 'PENDING',
         createdAt,
         expiresAt,

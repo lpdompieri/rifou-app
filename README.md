@@ -61,12 +61,15 @@ Aplicação web do RIFOU em Next.js, com o fluxo público de participação e a 
 
 O login do organizador, a recuperação de senha e as APIs do painel usam Cognito e AWS. O QR code e o código Pix desta etapa são demonstrativos e não aceitam pagamentos. A confirmação manual permite concluir testes da jornada enquanto a integração com um parceiro pagador não existe.
 
+As rifas, configurações e auditoria pertencem a uma organização. Cada organização recebe um código compartilhável no perfil; pedidos de acesso podem informar esse código para vincular novos usuários após a aprovação e criação da conta pelo administrador. A auditoria identifica o usuário que executou cada ação.
+
 O organizador pode conduzir o sorteio na seção “Sorteios” depois da data prevista, quando não houver reservas pendentes e existir pelo menos um número com pagamento confirmado. O resultado fica registrado na rifa e aparece no histórico público com o número sorteado, o primeiro nome e a inicial do sobrenome do ganhador, além da data e hora.
 
 ### Novas jornadas públicas e do organizador
 
 - A página inicial apresenta a plataforma e encaminha participantes ao catálogo pesquisável. O catálogo permite filtrar por campanha e organizador.
 - Cada reserva recebe um código público aleatório; use `/consultar-compra` para acompanhar status, números, comprovante em análise e resultado do sorteio.
+- Cada rifa aceita até quatro mídias entre fotos e vídeos. O organizador escolhe a foto de capa; a página pública da rifa exibe as mídias em carrossel e a Lambda remove do S3 todas as versões dos arquivos quando a rifa sai do histórico público.
 - O envio de imagem fica privado no S3 e exige validação manual pelo organizador. A aprovação confere novamente a disponibilidade dos números; conflitos ficam pendentes de resolução financeira.
 - Cada organizador pode publicar um perfil com identidade, mensagem e rifas selecionadas em `/organizadores/{id}`.
 - A seção “Marketing” reúne contatos que já fizeram reservas, indica recorrência e permite organizar listas e exportar CSV. O painel não envia mensagens.

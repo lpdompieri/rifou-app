@@ -440,6 +440,66 @@ function ParticipationSummary({ raffle, selectedNumbers, total }) {
   );
 }
 
+function RaffleMediaCarousel({ raffle }) {
+  const sourceMedia = Array.isArray(raffle.media) && raffle.media.length
+    ? raffle.media
+    : [{ type: 'IMAGE', url: raffle.image, alt: raffle.imageAlt || raffle.title }];
+  const featuredIndex = Number.isInteger(raffle.featuredMediaIndex)
+    && sourceMedia[raffle.featuredMediaIndex]?.type === 'IMAGE'
+    ? raffle.featuredMediaIndex
+    : sourceMedia.findIndex((item) => item.type === 'IMAGE');
+  const media = featuredIndex > 0
+    ? [sourceMedia[featuredIndex], ...sourceMedia.filter((_, index) => index !== featuredIndex)]
+    : sourceMedia;
+  const trackRef = useRef(null);
+  const dragRef = useRef(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+
+  useEffect(() => {
+    setActiveIndex(0);
+    trackRef.current?.scrollTo({ left: 0 });
+  }, [raffle.id, media.length]);
+
+  const scrollToIndex = (index) => {
+    const track = trackRef.current;
+    if (!track) return;
+    track.scrollTo({ left: index * track.clientWidth, behavior: 'smooth' });
+  };
+  const updateActiveIndex = (event) => {
+    const track = event.currentTarget;
+    if (track.clientWidth > 0) setActiveIndex(Math.min(media.length - 1, Math.max(0, Math.round(track.scrollLeft / track.clientWidth))));
+  };
+  const startDrag = (event) => {
+    if (event.pointerType !== 'mouse' || event.button !== 0 || event.target.closest('video, button')) return;
+    dragRef.current = { startX: event.clientX, scrollLeft: event.currentTarget.scrollLeft };
+    setIsDragging(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+  const moveDrag = (event) => {
+    if (!dragRef.current) return;
+    event.currentTarget.scrollLeft = dragRef.current.scrollLeft - (event.clientX - dragRef.current.startX);
+  };
+  const stopDrag = () => { dragRef.current = null; setIsDragging(false); };
+
+  return <div className="raffle-media-carousel" role="region" aria-roledescription="carrossel" aria-label="Fotos e vídeo do prêmio">
+    <div className="raffle-media-carousel__count" aria-live="polite">{activeIndex + 1} / {media.length}</div>
+    <div className={`raffle-media-carousel__track${isDragging ? ' raffle-media-carousel__track--dragging' : ''}`} ref={trackRef} onScroll={updateActiveIndex} onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={stopDrag} onPointerCancel={stopDrag} onDragStart={(event) => event.preventDefault()}>
+      {media.map((item, index) => <div className="raffle-media-carousel__slide" key={`${item.type}-${item.url || index}`}>
+        {item.type === 'VIDEO'
+          ? <video src={item.url} controls playsInline preload="metadata" aria-label={`Vídeo ${index + 1} do prêmio`} />
+          : <img src={item.url} alt={item.alt || raffle.imageAlt || raffle.title} draggable="false" />}
+      </div>)}
+    </div>
+    {media.length > 1 && <>
+      <button className="raffle-media-carousel__arrow raffle-media-carousel__arrow--previous" type="button" aria-label="Mídia anterior" onClick={() => scrollToIndex(Math.max(0, activeIndex - 1))} disabled={activeIndex === 0}>‹</button>
+      <button className="raffle-media-carousel__arrow raffle-media-carousel__arrow--next" type="button" aria-label="Próxima mídia" onClick={() => scrollToIndex(Math.min(media.length - 1, activeIndex + 1))} disabled={activeIndex === media.length - 1}>›</button>
+      <div className="raffle-media-carousel__dots" aria-label="Selecionar mídia">{media.map((item, index) => <button key={`${item.url}-${index}`} type="button" className={index === activeIndex ? 'raffle-media-carousel__dot raffle-media-carousel__dot--active' : 'raffle-media-carousel__dot'} aria-label={`Mostrar ${item.type === 'VIDEO' ? 'vídeo' : 'imagem'} ${index + 1}`} aria-current={index === activeIndex ? 'true' : undefined} onClick={() => scrollToIndex(index)} />)}</div>
+    </>}
+    {media.length > 1 && <p className="raffle-media-carousel__hint">Arraste ou deslize para ver as outras mídias</p>}
+  </div>;
+}
+
 function RaffleDetailsPage({ raffle, showNotice }) {
   const [selectedNumbers, setSelectedNumbers] = useState([]);
   const [currentPage, setCurrentPage] = useState(0);
@@ -789,9 +849,7 @@ function RaffleDetailsPage({ raffle, showNotice }) {
 
         <div className="detail-top-grid">
           <section className="detail-overview">
-            <div className="detail-overview__image-wrap">
-              <img src={raffle.image} alt={raffle.imageAlt} className="detail-overview__image" />
-            </div>
+            <RaffleMediaCarousel raffle={raffle} />
             <div className="detail-overview__content">
               <span className={`detail-status${raffle.status === 'DRAWN' ? ' detail-status--drawn' : ''}`}><span /> {raffle.status === 'DRAWN' ? 'Sorteio realizado' : 'Rifa ativa'}</span>
               <h1>{raffle.title}</h1>
