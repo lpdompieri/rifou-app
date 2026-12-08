@@ -53,7 +53,8 @@ export const handler = async (event) => {
       continue;
     }
 
-    const numberUpdates = order.numbers.map((number) => ({
+    const proofPending = order.paymentProofPending === true;
+    const numberUpdates = proofPending ? [] : order.numbers.map((number) => ({
       Update: {
         TableName: numbersTable,
         Key: { raffleId: order.raffleId, number },
@@ -67,7 +68,7 @@ export const handler = async (event) => {
         },
       },
     }));
-    const participantLimitUpdate = order.paymentProofPending !== true && order.participantCountTracked === true
+    const participantLimitUpdate = !proofPending && order.participantCountTracked === true
       && typeof order.participantId === 'string'
       ? [{
         Update: {
@@ -80,7 +81,45 @@ export const handler = async (event) => {
         },
       }]
       : [];
-    const expiredOrderStatus = order.paymentProofPending === true ? 'UNDER_REVIEW_EXPIRED' : 'EXPIRED';
+    const raffleReservationUpdate = proofPending ? [] : [{
+      Update: {
+        TableName: rafflesTable,
+        Key: { raffleId: order.raffleId },
+        UpdateExpression: 'SET #financialsLocked = :locked, #historyChecked = :checked, reservedCount = reservedCount - :quantity',
+        ConditionExpression: 'reservedCount >= :positiveQuantity',
+        ExpressionAttributeNames: { '#financialsLocked': 'financialsLocked', '#historyChecked': 'financialsHistoryChecked' },
+        ExpressionAttributeValues: {
+          ':locked': true,
+          ':checked': true,
+          ':quantity': order.numbers.length,
+          ':positiveQuantity': order.numbers.length,
+        },
+      },
+    }];
+    const expiredOrderStatus = proofPending ? 'UNDER_REVIEW_EXPIRED' : 'EXPIRED';
+    const orderExpirationUpdate = {
+      Update: {
+        TableName: transactionsTable,
+        Key: { transactionId: order.transactionId },
+        UpdateExpression: proofPending
+          ? 'SET #status = :expired, expiredAt = :expiredAt, #reservationPreserved = :true REMOVE pendingStatus'
+          : 'SET #status = :expired, expiredAt = :expiredAt REMOVE pendingStatus',
+        ConditionExpression: proofPending
+          ? '#status = :pending AND expiresAtEpoch <= :nowEpoch AND #proofPending = :true'
+          : '#status = :pending AND expiresAtEpoch <= :nowEpoch',
+        ExpressionAttributeNames: {
+          '#status': 'status',
+          ...(proofPending ? { '#proofPending': 'paymentProofPending', '#reservationPreserved': 'paymentProofReservationPreserved' } : {}),
+        },
+        ExpressionAttributeValues: {
+          ':expired': expiredOrderStatus,
+          ':pending': 'PENDING',
+          ':expiredAt': nowIso,
+          ':nowEpoch': nowEpoch,
+          ...(proofPending ? { ':true': true } : {}),
+        },
+      },
+    };
 
     try {
       await dynamo.send(new TransactWriteCommand({
@@ -88,36 +127,8 @@ export const handler = async (event) => {
         TransactItems: [
           ...numberUpdates,
           ...participantLimitUpdate,
-          {
-            Update: {
-              TableName: rafflesTable,
-              Key: { raffleId: order.raffleId },
-              UpdateExpression: 'SET #financialsLocked = :locked, #historyChecked = :checked, reservedCount = reservedCount - :quantity',
-              ConditionExpression: 'reservedCount >= :positiveQuantity',
-              ExpressionAttributeNames: { '#financialsLocked': 'financialsLocked', '#historyChecked': 'financialsHistoryChecked' },
-              ExpressionAttributeValues: {
-                ':locked': true,
-                ':checked': true,
-                ':quantity': order.numbers.length,
-                ':positiveQuantity': order.numbers.length,
-              },
-            },
-          },
-          {
-            Update: {
-              TableName: transactionsTable,
-              Key: { transactionId: order.transactionId },
-              UpdateExpression: 'SET #status = :expired, expiredAt = :expiredAt REMOVE pendingStatus',
-              ConditionExpression: '#status = :pending AND expiresAtEpoch <= :nowEpoch',
-              ExpressionAttributeNames: { '#status': 'status' },
-              ExpressionAttributeValues: {
-                ':expired': expiredOrderStatus,
-                ':pending': 'PENDING',
-                ':expiredAt': nowIso,
-                ':nowEpoch': nowEpoch,
-              },
-            },
-          },
+          ...raffleReservationUpdate,
+          orderExpirationUpdate,
         ],
       }));
       expired += 1;

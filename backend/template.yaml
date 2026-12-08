@@ -1194,6 +1194,7 @@ Resources:
             - Sid: UpdatePublicPurchaseProofState
               Effect: Allow
               Action:
+                - dynamodb:GetItem
                 - dynamodb:UpdateItem
               Resource: !GetAtt RaffleTransactionsTable.Arn
             - Sid: ReadRaffleForPurchaseStatus
