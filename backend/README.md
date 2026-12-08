@@ -29,7 +29,7 @@ As gravações em `TransactWriteItems` também exigem permissões IAM para cada 
 
 - `GET /api/v1/organizer/dashboard` retorna totais e rifas do organizador autenticado.
 - `GET /api/v1/organizer/finance?month=AAAA-MM&raffleId=...` retorna valores gerais ou filtrados por mês e/ou rifa. O mês considera a data de confirmação do pagamento; reservas ainda válidas são incluídas se foram criadas no mês.
-- `GET /api/v1/organizer/settings/raffles` consulta o prazo configurado para concluir rifas sorteadas; `PUT` recebe `{ "completionDelayDays": 30 }` (de 1 a 365 dias). Sem configuração, o prazo padrão é 30 dias.
+- `GET /api/v1/organizer/settings/raffles` consulta as configurações compartilhadas e informa o papel do usuário (`MASTER` ou `AUXILIARY`). `PUT` aceita `{ "completionDelayDays": 30 }` (de 1 a 365 dias) e, somente para o responsável principal, `pixKey` e `pixCity`. As rifas criadas por auxiliares usam a chave Pix configurada pelo responsável da organização.
 - `GET /api/v1/organizer/raffles?limit=50&nextToken=...` lista as rifas do organizador.
 - `POST /api/v1/organizer/raffles` cria uma rifa `DRAFT` ou `ACTIVE`.
 - `GET /api/v1/organizer/raffles/{raffleId}` consulta uma rifa própria.
