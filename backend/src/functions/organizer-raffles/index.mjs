@@ -77,6 +77,39 @@ function emailFromClaims(claims) {
     && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))?.toLowerCase() || '';
 }
 
+async function emailFromAccessToken(event) {
+  const authorization = Object.entries(event.headers || {})
+    .find(([name]) => name.toLowerCase() === 'authorization')?.[1] || '';
+  const accessToken = /^Bearer\s+(.+)$/i.exec(authorization)?.[1];
+  const region = process.env.AWS_REGION;
+  if (!accessToken || !region) return '';
+
+  try {
+    const response = await fetch(`https://cognito-idp.${region}.amazonaws.com/`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-amz-json-1.1',
+        'x-amz-target': 'AWSCognitoIdentityProviderService.GetUser',
+      },
+      body: JSON.stringify({ AccessToken: accessToken }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) return '';
+    const user = await response.json();
+    const attributes = Object.fromEntries((user.UserAttributes || []).map(({ Name, Value }) => [Name, Value]));
+    return emailFromClaims({ email: attributes.email, username: user.Username });
+  } catch {
+    return '';
+  }
+}
+
+class MissingAuditActorEmailError extends Error {
+  constructor() {
+    super('Could not resolve the authenticated organizer email for the audit record.');
+    this.name = 'MissingAuditActorEmailError';
+  }
+}
+
 async function ownerFrom(event) {
   const claims = event.requestContext?.authorizer?.jwt?.claims;
   const actorSub = claims?.sub;
@@ -84,7 +117,7 @@ async function ownerFrom(event) {
   if (!organizationsTable || !organizerMembershipsTable) {
     throw new Error('Organizer organization tables are not configured.');
   }
-  const email = emailFromClaims(claims);
+  let email = emailFromClaims(claims);
   const identity = {
     actorSub,
     label: typeof claims.name === 'string' && claims.name
@@ -102,6 +135,9 @@ async function ownerFrom(event) {
   }));
   let membership = membershipResult.Item;
   const hasExistingMembership = Boolean(membership);
+  email ||= emailFromClaims({ email: membership?.email });
+  if (!email) email = await emailFromAccessToken(event);
+  if (!membership && !email) return null;
 
   if (!membership && accessRequestsTable && email) {
     const requests = await dynamo.send(new QueryCommand({
@@ -187,24 +223,42 @@ async function ownerFrom(event) {
     }
   }
 
+  const actorEmail = email || emailFromClaims({ email: membership?.email });
+  if (!actorEmail) return null;
+
+  const organizationResult = await dynamo.send(new GetCommand({
+    TableName: organizationsTable,
+    Key: { organizationCode: membership.organizationCode },
+    ConsistentRead: true,
+  }));
+  const organization = organizationResult.Item;
+  if (!organization || organization.organizationId !== membership.organizationId) return null;
+  const isMaster = organization.createdBySub
+    ? organization.createdBySub === actorSub
+    : membership.organizationId === actorSub;
+
   return {
     ...identity,
+    email: actorEmail,
     // Keep the existing raffle owner key as the organization ID. For an
     // existing single-user organization this equals its original Cognito sub.
     sub: membership.organizationId,
     organizationId: membership.organizationId,
     organizationCode: membership.organizationCode,
+    role: isMaster ? 'MASTER' : 'AUXILIARY',
   };
 }
 
 function auditPut(owner, { action, raffleId, raffleTitle, details = {}, occurredAt = new Date().toISOString() }) {
   if (!auditEventsTable) throw new Error('Missing AUDIT_EVENTS_TABLE configuration.');
+  const actorEmail = emailFromClaims({ email: owner.email });
+  if (!actorEmail) throw new MissingAuditActorEmailError();
   const item = {
     auditId: randomUUID(),
     organizerSub: owner.sub,
     actorSub: owner.actorSub,
-    actor: owner.email || owner.label,
-    ...(owner.email ? { actorEmail: owner.email } : {}),
+    actor: actorEmail,
+    actorEmail,
     action,
     occurredAt,
     ...(raffleId ? { raffleId } : {}),
@@ -540,17 +594,42 @@ async function listAuditEvents(event, owner) {
     Limit: Math.min(MAX_AUDIT_PAGE_SIZE, requestedLimit),
     ExclusiveStartKey: exclusiveStartKey,
   }));
-  const items = (result.Items || []).filter((item) => item.organizerSub === owner.sub).map((item) => ({
-    auditId: item.auditId,
-    organizerSub: item.organizerSub,
-    actor: item.actor === 'Sistema' ? 'Sistema' : [item.actorEmail, owner.email, item.actor]
-      .find((value) => typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) || 'Organizador',
-    action: item.action,
-    raffleId: item.raffleId || '',
-    raffleTitle: item.raffleTitle || '',
-    occurredAt: item.occurredAt,
-    details: item.details || {},
+  const auditItems = (result.Items || []).filter((item) => item.organizerSub === owner.sub);
+  const actorSubs = [...new Set(auditItems
+    .filter((item) => item.actor !== 'Sistema'
+      && !emailFromClaims({ email: item.actorEmail })
+      && !emailFromClaims({ email: item.actor }))
+    .map((item) => item.actorSub || item.organizerSub)
+    .filter((value) => typeof value === 'string' && value))];
+  const actorEmailsBySub = new Map();
+  await Promise.all(actorSubs.map(async (actorSub) => {
+    const membership = await dynamo.send(new GetCommand({
+      TableName: organizerMembershipsTable,
+      Key: { organizerSub: actorSub },
+      ConsistentRead: true,
+    }));
+    const actorEmail = emailFromClaims({ email: membership.Item?.email });
+    if (actorEmail) actorEmailsBySub.set(actorSub, actorEmail);
   }));
+  const items = auditItems.map((item) => {
+    const actorSub = item.actorSub || item.organizerSub;
+    const actorEmail = item.actor === 'Sistema'
+      ? 'Sistema'
+      : emailFromClaims({ email: item.actorEmail })
+        || emailFromClaims({ email: item.actor })
+        || actorEmailsBySub.get(actorSub)
+        || 'E-mail indisponível';
+    return {
+      auditId: item.auditId,
+      organizerSub: item.organizerSub,
+      actor: actorEmail,
+      action: item.action,
+      raffleId: item.raffleId || '',
+      raffleTitle: item.raffleTitle || '',
+      occurredAt: item.occurredAt,
+      details: item.details || {},
+    };
+  });
   return json(200, { items, count: items.length, nextToken: encodeKey(result.LastEvaluatedKey) });
 }
 
@@ -951,13 +1030,29 @@ async function getOrganizerRaffleSettings(ownerSub) {
 async function saveOrganizerRaffleSettings(event, owner) {
   if (!appConfigTable || !auditEventsTable) return json(500, { message: 'As configurações ainda não estão disponíveis.' });
   const payload = readBody(event);
-  const days = Number(payload?.completionDelayDays);
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return json(400, { message: 'Informe as configurações em JSON.' });
+  }
+  const hasCompletionDelay = Object.hasOwn(payload, 'completionDelayDays');
+  const hasPixSettings = Object.hasOwn(payload, 'pixKey') || Object.hasOwn(payload, 'pixCity');
+  if (!hasCompletionDelay && !hasPixSettings) {
+    return json(400, { message: 'Nenhuma configuração válida foi enviada.' });
+  }
+  if (hasPixSettings && owner.role !== 'MASTER') {
+    return json(403, { message: 'Somente o responsável principal pode alterar a chave Pix da organização.' });
+  }
+
+  const currentSettings = await getOrganizerRaffleSettings(owner.sub);
+  const days = hasCompletionDelay ? Number(payload.completionDelayDays) : currentSettings.completionDelayDays;
   if (!Number.isInteger(days) || days < MIN_COMPLETION_DELAY_DAYS || days > MAX_COMPLETION_DELAY_DAYS) {
     return json(400, { message: 'Informe um prazo entre 1 e 365 dias após o sorteio.' });
   }
-  const rawPixKey = typeof payload?.pixKey === 'string' ? payload.pixKey.trim() : '';
+  const rawPixKey = hasPixSettings
+    ? (typeof payload.pixKey === 'string' ? payload.pixKey.trim() : '')
+    : currentSettings.pixKey;
   const pixKey = normalizePixKey(rawPixKey);
-  const pixCity = typeof payload?.pixCity === 'string' ? payload.pixCity.trim().replace(/\s+/g, ' ') : '';
+  const pixCityValue = hasPixSettings && Object.hasOwn(payload, 'pixCity') ? payload.pixCity : currentSettings.pixCity;
+  const pixCity = typeof pixCityValue === 'string' ? pixCityValue.trim().replace(/\s+/g, ' ') : '';
   if ((pixKey && !pixCity) || (!pixKey && pixCity)) {
     return json(400, { message: 'Informe a chave Pix e a cidade do recebedor, ou deixe os dois campos vazios.' });
   }
@@ -977,7 +1072,10 @@ async function saveOrganizerRaffleSettings(event, owner) {
       }),
     ],
   }));
-  return json(200, { settings: { completionDelayDays: days, pixKey, pixCity, updatedAt: now } });
+  return json(200, {
+    settings: { completionDelayDays: days, pixKey, pixCity, updatedAt: now },
+    access: { role: owner.role, canManagePix: owner.role === 'MASTER' },
+  });
 }
 
 function monthEpochBounds(month) {
@@ -2458,12 +2556,21 @@ export const handler = async (event) => {
     const owner = await ownerFrom(event);
     if (!owner) return json(401, { message: 'Sessão do organizador inválida.' });
     if (routeKey === 'GET /api/v1/organizer/organization') {
-      return json(200, { organization: { organizationCode: owner.organizationCode } });
+      return json(200, {
+        organization: {
+          organizationCode: owner.organizationCode,
+          role: owner.role,
+          isMaster: owner.role === 'MASTER',
+        },
+      });
     }
     if (routeKey === 'GET /api/v1/organizer/dashboard') return await dashboard(owner.sub);
     if (routeKey === 'GET /api/v1/organizer/finance') return await finance(event, owner.sub);
     if (routeKey === 'GET /api/v1/organizer/settings/raffles') {
-      return json(200, { settings: await getOrganizerRaffleSettings(owner.sub) });
+      return json(200, {
+        settings: await getOrganizerRaffleSettings(owner.sub),
+        access: { role: owner.role, canManagePix: owner.role === 'MASTER' },
+      });
     }
     if (routeKey === 'PUT /api/v1/organizer/settings/raffles') return await saveOrganizerRaffleSettings(event, owner);
     if (routeKey === 'POST /api/v1/organizer/raffle-images/upload-url') return await createRaffleImageUpload(event, owner);
@@ -2503,6 +2610,9 @@ export const handler = async (event) => {
       routeKey,
       requestId: event.requestContext?.requestId,
     });
+    if (error?.name === 'MissingAuditActorEmailError') {
+      return json(403, { message: 'Não foi possível identificar o e-mail da conta para registrar a auditoria.' });
+    }
     return json(500, { message: 'Não foi possível concluir a operação da rifa agora.' });
   }
 };

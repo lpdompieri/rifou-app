@@ -762,6 +762,7 @@ button:focus-visible, a:focus-visible { outline: 3px solid #d5a82d; outline-offs
 .dashboard-settings-card .button { justify-self: start; min-height: 40px; font-size: 10px; }
 .dashboard-organization-code { display: grid; gap: 7px; padding: 12px; border: 1px solid #e3ebe6; border-radius: 10px; background: #f7faf8; }
 .dashboard-organization-code > span { color: #748178; font-size: 9px; font-weight: 700; }
+.dashboard-organization-code > strong { color: #215c43; font-size: 13px; }
 .dashboard-organization-code code { color: #215c43; font-size: 15px; font-weight: 800; letter-spacing: .08em; overflow-wrap: anywhere; }
 .dashboard-organization-card > small { color: #8b968f; font-size: 9px; line-height: 1.5; }
 .dashboard-preference { display: flex; align-items: center; justify-content: space-between; gap: 15px; border-top: 1px solid #eef2ef; padding: 12px 0 0; }

@@ -1701,6 +1701,7 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
   const [loadingRaffleSettings, setLoadingRaffleSettings] = useState(true);
   const [savingRaffleSettings, setSavingRaffleSettings] = useState(false);
   const [savingPixSettings, setSavingPixSettings] = useState(false);
+  const canManagePix = organization?.role === 'MASTER';
 
   useEffect(() => {
     let cancelled = false;
@@ -1798,11 +1799,9 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
     try {
       const result = await organizerApi('/api/organizador/settings/raffles', {
         method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ completionDelayDays: days, pixKey, pixCity }),
+        body: JSON.stringify({ completionDelayDays: days }),
       });
       setCompletionDelayDays(Number(result.settings?.completionDelayDays || days));
-      setPixKey(result.settings?.pixKey || '');
-      setPixCity(result.settings?.pixCity || '');
       setNotice('Configuração de conclusão das rifas atualizada.');
     } catch (error) {
       setNotice(error.message || 'Não foi possível salvar as configurações das rifas.');
@@ -1813,6 +1812,10 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
 
   const savePixSettings = async (event) => {
     event.preventDefault();
+    if (!canManagePix) {
+      setNotice('Somente o responsável principal pode alterar a chave Pix da organização.');
+      return;
+    }
     const rawKey = pixKey.trim();
     const compactKey = rawKey.replace(/[\s().-]/g, '');
     const digitsKey = rawKey.replace(/\D/g, '');
@@ -1861,7 +1864,8 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
       </form>
       <section className="dashboard-card dashboard-settings-card dashboard-organization-card">
         <h2>Organização</h2>
-        <p>Os usuários vinculados a esta organização compartilham as mesmas rifas, configurações e histórico de auditoria.</p>
+        <p>Os usuários vinculados a esta organização compartilham as rifas e o histórico. O responsável principal configura o Pix; os auxiliares podem criar e gerenciar rifas usando essa mesma chave.</p>
+        <div className="dashboard-organization-code"><span>Seu perfil</span><strong>{organization ? (canManagePix ? 'Responsável principal' : 'Auxiliar') : 'Carregando…'}</strong></div>
         <div className="dashboard-organization-code"><span>ID da organização</span><code>{organization?.organizationCode || 'Carregando…'}</code></div>
         <button className="button" type="button" onClick={copyOrganizationCode} disabled={!organization?.organizationCode}>Copiar ID</button>
         <small>Compartilhe este ID somente com as pessoas que devem ter acesso para criar e gerenciar as rifas da organização.</small>
@@ -1874,10 +1878,12 @@ function SettingsSection({ user, setNotice, onProfileUpdated }) {
       </form>
       <form className="dashboard-card dashboard-settings-card" onSubmit={savePixSettings}>
         <h2>Recebimento por Pix</h2>
-        <p>O valor será enviado diretamente para esta chave. O Rifou gera um QR Pix estático; a confirmação do pagamento continua manual pelo organizador.</p>
-        <label className="organizer-field"><span>Chave Pix</span><input value={pixKey} onChange={(event) => setPixKey(event.target.value)} maxLength={77} autoComplete="off" placeholder="E-mail, telefone +55, CPF/CNPJ ou chave aleatória" disabled={loadingRaffleSettings} /><small>Use uma chave cadastrada na instituição financeira que receberá os pagamentos.</small></label>
-        <label className="organizer-field"><span>Cidade do recebedor</span><input value={pixCity} onChange={(event) => setPixCity(event.target.value)} maxLength={15} autoComplete="address-level2" placeholder="Ex.: SAO PAULO" disabled={loadingRaffleSettings} /><small>Obrigatória junto com a chave Pix. Até 15 caracteres.</small></label>
-        <button className="button" type="submit" disabled={loadingRaffleSettings || savingPixSettings}>{savingPixSettings ? 'Salvando...' : pixKey ? 'Salvar dados Pix' : 'Salvar chave Pix'}</button>
+        <p>{canManagePix
+          ? 'O valor será enviado diretamente para esta chave em todas as rifas da organização. O Rifou gera um QR Pix estático; a confirmação do pagamento continua manual.'
+          : 'Esta chave pertence ao responsável principal e será usada nos QR Codes de todas as rifas da organização.'}</p>
+        <label className="organizer-field"><span>Chave Pix</span><input value={pixKey} onChange={(event) => setPixKey(event.target.value)} maxLength={77} autoComplete="off" placeholder="E-mail, telefone +55, CPF/CNPJ ou chave aleatória" disabled={loadingRaffleSettings || !canManagePix} /><small>{canManagePix ? 'Use uma chave cadastrada na instituição financeira que receberá os pagamentos.' : 'Somente o responsável principal pode editar esta chave.'}</small></label>
+        <label className="organizer-field"><span>Cidade do recebedor</span><input value={pixCity} onChange={(event) => setPixCity(event.target.value)} maxLength={15} autoComplete="address-level2" placeholder="Ex.: SAO PAULO" disabled={loadingRaffleSettings || !canManagePix} /><small>Obrigatória junto com a chave Pix. Até 15 caracteres.</small></label>
+        {canManagePix && <button className="button" type="submit" disabled={loadingRaffleSettings || savingPixSettings}>{savingPixSettings ? 'Salvando...' : pixKey ? 'Salvar dados Pix' : 'Salvar chave Pix'}</button>}
       </form>
       <section className="dashboard-card dashboard-settings-card">
         <h2>Segurança da conta</h2><p>Login e recuperação de senha são protegidos pelo Cognito.</p>
