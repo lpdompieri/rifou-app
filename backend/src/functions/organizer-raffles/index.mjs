@@ -38,6 +38,7 @@ const MAX_SUPPORT_TICKET_PAGE_SIZE = 50;
 const MAX_RAFFLE_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_RAFFLE_VIDEO_BYTES = 50 * 1024 * 1024;
 const MAX_RAFFLE_MEDIA_ITEMS = 4;
+const PROOF_REUPLOAD_WINDOW_SECONDS = 15 * 60;
 const HOME_FEATURED_CONFIG_KEY = 'HOME_FEATURED_RAFFLE';
 const DEFAULT_COMPLETION_DELAY_DAYS = 30;
 const MIN_COMPLETION_DELAY_DAYS = 1;
@@ -2460,36 +2461,82 @@ async function rejectPaymentProof(event, owner) {
   const order = result.Item;
   if (!order || order.raffleId !== raffleId) return json(404, { message: 'Participação não encontrada nesta rifa.' });
   if (!['UNDER_REVIEW', 'UNDER_REVIEW_EXPIRED'].includes(order.status) || order.paymentProofPending !== true) return json(409, { message: 'Esta participação não tem um comprovante pendente de análise.' });
-  const now = new Date().toISOString();
-  const expired = order.status === 'UNDER_REVIEW_EXPIRED' || Number(order.expiresAtEpoch || 0) <= Math.floor(Date.now() / 1000);
-  const nextStatus = expired ? 'EXPIRED' : 'PENDING';
+  if (typeof order.paymentProofKey !== 'string' || !order.paymentProofKey) {
+    return json(409, { message: 'O arquivo do comprovante não está mais associado a esta participação.' });
+  }
+  if (!Array.isArray(order.numbers) || order.numbers.length < 1 || order.numbers.length > MAX_NUMBERS_PER_USER) {
+    return json(409, { message: 'Não foi possível validar os números desta participação.' });
+  }
+  const nowEpoch = Math.floor(Date.now() / 1000);
+  const now = new Date(nowEpoch * 1000).toISOString();
+  const expiresAtEpoch = Math.max(Number(order.expiresAtEpoch || 0), nowEpoch + PROOF_REUPLOAD_WINDOW_SECONDS);
+  const expiresAt = new Date(expiresAtEpoch * 1000).toISOString();
+  const reservationWasReleased = order.status === 'UNDER_REVIEW_EXPIRED'
+    && order.paymentProofReservationPreserved !== true;
   const payload = readBody(event) || {};
   const note = typeof payload.note === 'string' ? payload.note.trim().slice(0, 300) : '';
+  const numberUpdates = order.numbers.map((number) => ({
+    Update: {
+      TableName: raffleNumbersTable,
+      Key: { raffleId, number },
+      UpdateExpression: 'SET #status = :reserved, reservationId = :transactionId, reservedUntil = :expiresAt, reservedUntilEpoch = :expiresAtEpoch',
+      ConditionExpression: 'attribute_not_exists(#status) OR #status = :available OR (#status = :reserved AND reservationId = :transactionId)',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: {
+        ':reserved': 'RESERVED',
+        ':available': 'AVAILABLE',
+        ':transactionId': transactionId,
+        ':expiresAt': expiresAt,
+        ':expiresAtEpoch': expiresAtEpoch,
+      },
+    },
+  }));
   const updates = [
+    ...numberUpdates,
+    ...(reservationWasReleased ? [{
+      Update: {
+        TableName: tableName,
+        Key: { raffleId },
+        UpdateExpression: 'SET #financialsLocked = :locked, #historyChecked = :checked ADD reservedCount :quantity',
+        ConditionExpression: '#status = :active AND #reservedCount = :reservedCount AND #confirmedCount = :confirmedCount AND #numberCount = :numberCount',
+        ExpressionAttributeNames: { '#status': 'status', '#reservedCount': 'reservedCount', '#confirmedCount': 'confirmedCount', '#numberCount': 'numberCount', '#financialsLocked': 'financialsLocked', '#historyChecked': 'financialsHistoryChecked' },
+        ExpressionAttributeValues: {
+          ':active': 'ACTIVE', ':locked': true, ':checked': true,
+          ':quantity': order.numbers.length,
+          ':reservedCount': Number(raffle.reservedCount || 0),
+          ':confirmedCount': Number(raffle.confirmedCount || 0),
+          ':numberCount': Number(raffle.numberCount || 0),
+        },
+      },
+    }] : []),
     {
       Update: {
         TableName: transactionsTable,
         Key: { transactionId },
-        UpdateExpression: `SET #status = :nextStatus, #proofPending = :false, #reviewedAt = :now, #reviewStatus = :rejected, #reviewHistory = list_append(if_not_exists(#reviewHistory, :empty), :entry)${expired ? ' REMOVE #pendingStatus' : ''}`,
-        ConditionExpression: '(#status = :review OR #status = :reviewExpired) AND #proofPending = :true',
-        ExpressionAttributeNames: { '#status': 'status', '#proofPending': 'paymentProofPending', '#reviewedAt': 'paymentProofReviewedAt', '#reviewStatus': 'paymentProofReviewStatus', '#reviewHistory': 'paymentProofReviewHistory', '#pendingStatus': 'pendingStatus' },
-        ExpressionAttributeValues: { ':nextStatus': nextStatus, ':false': false, ':true': true, ':now': now, ':rejected': 'REJECTED', ':empty': [], ':entry': [{ status: 'REJECTED', occurredAt: now, note, proofKey: order.paymentProofKey }], ':review': 'UNDER_REVIEW', ':reviewExpired': 'UNDER_REVIEW_EXPIRED' },
+        UpdateExpression: 'SET #status = :pending, #proofPending = :false, #reviewedAt = :now, #reviewStatus = :rejected, #reviewHistory = list_append(if_not_exists(#reviewHistory, :empty), :entry), #expiresAt = :expiresAt, #expiresAtEpoch = :expiresAtEpoch, #pendingStatus = :pending REMOVE #reservationPreserved',
+        ConditionExpression: '(#status = :review OR #status = :reviewExpired) AND #proofPending = :true AND #proofKey = :proofKey',
+        ExpressionAttributeNames: { '#status': 'status', '#proofPending': 'paymentProofPending', '#reviewedAt': 'paymentProofReviewedAt', '#reviewStatus': 'paymentProofReviewStatus', '#reviewHistory': 'paymentProofReviewHistory', '#proofKey': 'paymentProofKey', '#expiresAt': 'expiresAt', '#expiresAtEpoch': 'expiresAtEpoch', '#pendingStatus': 'pendingStatus', '#reservationPreserved': 'paymentProofReservationPreserved' },
+        ExpressionAttributeValues: { ':pending': 'PENDING', ':false': false, ':true': true, ':now': now, ':rejected': 'REJECTED', ':empty': [], ':entry': [{ status: 'REJECTED', occurredAt: now, note, proofKey: order.paymentProofKey }], ':review': 'UNDER_REVIEW', ':reviewExpired': 'UNDER_REVIEW_EXPIRED', ':proofKey': order.paymentProofKey, ':expiresAt': expiresAt, ':expiresAtEpoch': expiresAtEpoch },
       },
     },
+    auditPut(owner, { action: 'PAYMENT_PROOF_REJECTED', raffleId, raffleTitle: raffle.title || '', occurredAt: now, details: { transactionId, numbers: order.numbers, note } }),
   ];
-  if (expired && order.participantCountTracked === true && participantLimitsTable && typeof order.participantId === 'string') {
-    updates.push({ Update: {
-      TableName: participantLimitsTable,
-      Key: { raffleId, participantId: order.participantId },
-      UpdateExpression: 'SET #activeNumbers = #activeNumbers - :quantity',
-      ConditionExpression: '#activeNumbers >= :quantity',
-      ExpressionAttributeNames: { '#activeNumbers': 'activeNumbers' },
-      ExpressionAttributeValues: { ':quantity': order.numbers.length },
-    } });
+  try {
+    await dynamo.send(new TransactWriteCommand({ TransactItems: updates }));
+  } catch (error) {
+    if (error?.name !== 'TransactionCanceledException' && error?.name !== 'TransactionConflictException') throw error;
+    const states = await readOrderNumberStates(raffleId, order.numbers, transactionId);
+    if (states.conflicts.length) {
+      await markProofResolutionRequired(order, raffle, owner, states.conflicts);
+      return json(409, { code: 'NUMBER_CONFLICT', conflictNumbers: states.conflicts, message: `Os números ${states.conflicts.join(', ')} foram comprometidos por outra compra. A recusa não liberou nem tomou esses números; registre a resolução financeira.` });
+    }
+    const latest = await dynamo.send(new GetCommand({ TableName: transactionsTable, Key: { transactionId }, ConsistentRead: true }));
+    if (latest.Item?.status === 'PENDING') {
+      return json(200, { item: { transactionId, raffleId, status: 'PENDING', paymentProofReviewStatus: 'REJECTED', alreadyRejected: true } });
+    }
+    return json(409, { message: 'A compra mudou durante a recusa. Atualize a lista e tente novamente.' });
   }
-  updates.push(auditPut(owner, { action: 'PAYMENT_PROOF_REJECTED', raffleId, raffleTitle: raffle.title || '', occurredAt: now, details: { transactionId, numbers: order.numbers, note } }));
-  await dynamo.send(new TransactWriteCommand({ TransactItems: updates }));
-  return json(200, { item: { transactionId, raffleId, status: nextStatus, paymentProofReviewStatus: 'REJECTED' } });
+  return json(200, { item: { transactionId, raffleId, status: 'PENDING', paymentProofReviewStatus: 'REJECTED', expiresAt } });
 }
 
 async function updatePaymentResolution(event, owner) {

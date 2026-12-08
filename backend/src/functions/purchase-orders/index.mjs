@@ -45,7 +45,15 @@ async function findOrder(code) {
       ExpressionAttributeValues: { ':codeHash': hash },
       Limit: 2,
     }));
-    if ((result.Items || []).length === 1) return result.Items[0];
+    if ((result.Items || []).length === 1) {
+      const indexedOrder = result.Items[0];
+      const current = await dynamo.send(new GetCommand({
+        TableName: transactionsTable,
+        Key: { transactionId: indexedOrder.transactionId },
+        ConsistentRead: true,
+      }));
+      if (current.Item) return current.Item;
+    }
     if (attempt < 1) await new Promise((resolve) => setTimeout(resolve, 60));
   }
   return null;
@@ -90,7 +98,12 @@ async function getPublicPurchase(event, code) {
     canSubmitProof,
     proofSubmittedAt: order.paymentProofSubmittedAt || '',
     proofReviewStatus: order.paymentProofReviewStatus || '',
-    proofReviewNote: Array.isArray(order.paymentProofReviewHistory) ? order.paymentProofReviewHistory.at(-1)?.note || '' : '',
+    proofReviewNote: Array.isArray(order.paymentProofReviewHistory)
+      ? [...order.paymentProofReviewHistory].reverse().find((entry) => entry.status === 'REJECTED')?.note || ''
+      : '',
+    proofReviewRejectedAt: Array.isArray(order.paymentProofReviewHistory)
+      ? [...order.paymentProofReviewHistory].reverse().find((entry) => entry.status === 'REJECTED')?.occurredAt || ''
+      : '',
     conflictNumbers: Array.isArray(order.paymentProofConflictNumbers) ? order.paymentProofConflictNumbers : [],
     refundResolutionStatus: order.refundResolutionStatus || '',
     refundResolutionUpdatedAt: order.refundResolutionUpdatedAt || '',
